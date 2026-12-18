@@ -7,6 +7,10 @@ edition = "2021"
 # A workspace of its own, excluded from the hokulea workspace; see the crate docs.
 [workspace]
 
+# Used only through `#[serde(with = "base64_bytes")]`, which cargo-machete cannot see.
+[package.metadata.cargo-machete]
+ignored = ["base64-bytes"]
+
 [dependencies]
 hokulea-espresso-da = { path = "../espresso-da" }
 

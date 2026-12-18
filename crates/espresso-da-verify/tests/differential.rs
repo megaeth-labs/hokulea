@@ -472,7 +472,11 @@ fn mutated_string(rng: &mut StdRng, s: &str) -> Option<String> {
     if let Ok(mut bytes) = STANDARD.decode(s) {
         match rng.gen_range(0..3) {
             0 if !bytes.is_empty() => {
-                flip_bit(rng, &mut bytes);
+                let before = bytes.clone();
+                let at = flip_bit(rng, &mut bytes);
+                if grows_a_length_prefix(&before, &bytes, at) {
+                    return None;
+                }
             }
             1 => bytes.push(rng.gen()),
             _ => {
@@ -496,10 +500,12 @@ fn flip_bit(rng: &mut StdRng, bytes: &mut [u8]) -> usize {
 /// Such a value is most likely an ark-serialize `Vec` length, and both upstream and the
 /// vendored subset (the same jellyfish and ark-serialize code) then call
 /// `Vec::with_capacity` with it, which aborts the process instead of returning an error.
-/// An abort cannot be compared, so these mutations are skipped. Hash and field bytes
-/// rarely form a `u64` below 2^32, so this skips little else.
+/// An abort cannot be compared, so these mutations are skipped. The bound is the element
+/// count times the element size: 2^20 keeps the largest such allocation far below a CI
+/// runner's memory, while real proofs hold a few hundred elements at most. Hash and field
+/// bytes rarely form a `u64` below 2^20, so this skips little else.
 fn grows_a_length_prefix(before: &[u8], after: &[u8], at: usize) -> bool {
-    const SMALL: u64 = 1 << 32;
+    const SMALL: u64 = 1 << 20;
     let word = |bytes: &[u8], start: usize| {
         u64::from_le_bytes(bytes[start..start + 8].try_into().expect("8 bytes"))
     };
