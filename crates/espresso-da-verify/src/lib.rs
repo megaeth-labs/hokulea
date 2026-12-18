@@ -1,5 +1,5 @@
-//! Evidence verification for Espresso DA commitments, on top of the espresso-network
-//! crates pinned at rev `026fe70683e5a38baf07840f23d5b6a07bfc7dde`.
+//! Evidence verification for Espresso DA commitments, on top of a vendored subset of
+//! the espresso-network crates at rev `026fe70683e5a38baf07840f23d5b6a07bfc7dde`.
 //!
 //! The validity rules live in `hokulea-espresso-da`; this crate verifies the evidence
 //! those rules consume. For the L1-anchored path, [`verify_anchored_inclusion`] walks
@@ -14,23 +14,35 @@
 //! [`Invalid`](hokulea_espresso_da::Invalid) verdict: the server retries and the guest
 //! aborts.
 //!
+//! # Vendored subset
+//!
+//! `espresso-types`, `hotshot-types` and `light-client` cannot link into a zkVM guest:
+//! they pull in tokio, alloy 2, a 32 MiB SRS and rayon. [`vendor`] holds the subset that
+//! verification needs, so the normal dependencies are the EspressoSystems primitives
+//! (commit, jellyfish, reed-solomon-simd) only. `VENDORED.md` maps every vendored file
+//! to its upstream path and lists the deviations; the differential tests check the
+//! subset against upstream, which is a dev-dependency only.
+//!
 //! # Why a separate workspace
 //!
-//! `espresso-types` requires `p3-maybe-rayon ^0.2`, which cannot coexist with the
-//! `=0.2.3-succinct` that the hokulea workspace locks through its SP1 dependencies.
-//! This crate is therefore excluded from the hokulea workspace and carries its own
-//! `Cargo.lock`, seeded from the espresso-network lockfile at the pinned revision.
-//! It depends on `hokulea-espresso-da` by path, so downstream crates can depend on
-//! both by the same git revision.
+//! The upstream dev-dependencies require `p3-maybe-rayon ^0.2`, which cannot coexist
+//! with the `=0.2.3-succinct` that the hokulea workspace locks through its SP1
+//! dependencies. This crate is therefore excluded from the hokulea workspace and
+//! carries its own `Cargo.lock`. It depends on `hokulea-espresso-da` by path, so
+//! downstream crates can depend on both by the same git revision.
 
 use alloy_primitives::U256;
 use ark_ff::{BigInteger, PrimeField};
 use ark_serialize::CanonicalSerialize;
 use hokulea_espresso_da::EspressoDaCommitment;
-use hotshot_types::light_client::{hash_bytes_to_field, CircuitField};
+use vendor::hotshot_types::light_client::{hash_bytes_to_field, CircuitField};
 
-pub use espresso_types::{BlockMerkleCommitment, Header, NamespaceId};
-pub use light_client::consensus::{header::HeaderProof, namespace::NamespaceProof};
+pub mod vendor;
+
+pub use vendor::{
+    espresso_types::{BlockMerkleCommitment, Header, NamespaceId},
+    light_client::consensus::{header::HeaderProof, namespace::NamespaceProof},
+};
 
 /// Evidence that failed to verify. Never a reason to skip a commitment.
 #[derive(Debug, thiserror::Error)]
