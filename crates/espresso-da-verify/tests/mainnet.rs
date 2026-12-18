@@ -3,6 +3,7 @@
 mod common;
 
 use alloy_primitives::{Bytes, Log, LogData, B256, U256};
+use bincode::Options;
 use hokulea_espresso_da::{
     check_anchor, check_commitment, select_frame, Anchor, EspressoDaCommitment, Invalid, Params,
     NEW_STATE_TOPIC,
@@ -13,6 +14,7 @@ use hokulea_espresso_da_verify::{
 };
 
 use common::{fixture, fixture_json};
+use serde::{de::DeserializeOwned, Serialize};
 
 /// Height and `blockCommRoot` of a mainnet light-client state.
 const LC_HEIGHT: u64 = 37_992_819;
@@ -255,6 +257,49 @@ fn anchored_inclusion_rejects_wrong_namespace() {
         result,
         Err(EvidenceError::NamespaceIndex { first: None, .. })
     ));
+}
+
+// Witness transport: hosts carry the evidence to the guest as bincode 1 with fixed-width
+// integers, rejecting trailing bytes.
+
+fn witness_roundtrip<T: Serialize + DeserializeOwned>(value: &T) -> T {
+    let codec = || {
+        bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .reject_trailing_bytes()
+    };
+    let bytes = codec().serialize(value).expect("encodes");
+    codec().deserialize(&bytes).expect("decodes")
+}
+
+#[test]
+fn bincode_witness_roundtrip_verifies() {
+    let c = commitment(BLOCK, NAMESPACE, 0);
+    let decoded_ns_proof = witness_roundtrip(&ns_proof());
+    assert_eq!(decoded_ns_proof, ns_proof());
+    let txs = verify_anchored_inclusion(
+        lc_root(),
+        LC_HEIGHT,
+        &witness_roundtrip(&bmt_root()),
+        witness_roundtrip(&header_proof()),
+        &decoded_ns_proof,
+        &c,
+    )
+    .expect("decoded evidence verifies");
+    assert_eq!(txs, anchored(&c).expect("valid evidence"));
+
+    let root_header: Header = fixture("availability_header_27953760.json");
+    let proof: HeaderProof = fixture("light-client_header_27953760_27953759.json");
+    let ns_proof: NamespaceProof = fixture("light-client_namespace_27953759_3313939.json");
+    let header = verify_header_at(
+        witness_roundtrip(&proof),
+        witness_roundtrip(&root_header).block_merkle_tree_root(),
+        27_953_759,
+    )
+    .expect("decoded v0.7 header proof verifies");
+    let txs = namespace_transactions(&witness_roundtrip(&ns_proof), &header, 3_313_939)
+        .expect("decoded namespace proof verifies");
+    assert_eq!(txs.iter().map(Vec::len).collect::<Vec<_>>(), [861]);
 }
 
 // End to end: the rules from hokulea-espresso-da around the verified evidence.
