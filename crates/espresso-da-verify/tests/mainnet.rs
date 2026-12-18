@@ -121,7 +121,13 @@ fn namespace_transactions_verify() {
 fn namespace_proof_rejected_for_wrong_namespace() {
     let header = header_proof().header().clone();
     let result = namespace_transactions(&ns_proof(), &header, NAMESPACE + 1);
-    assert!(matches!(result, Err(EvidenceError::NamespaceProof(_))));
+    assert!(matches!(
+        result,
+        Err(EvidenceError::NamespaceIndex {
+            proven: 0,
+            first: None
+        })
+    ));
 }
 
 #[test]
@@ -150,6 +156,30 @@ fn tampered_namespace_proof_rejected() {
 }
 
 #[test]
+fn namespace_proof_rejected_for_another_table_entry() {
+    // The fixture proves entry 0, the only entry of the block's namespace table.
+    let header = header_proof().header().clone();
+    assert!(namespace_transactions(&ns_proof(), &header, NAMESPACE).is_ok());
+    for index in [1u64, 2, u64::from(u32::MAX)] {
+        let mut json = fixture_json("light-client_namespace_37992818_33139.json");
+        *json
+            .pointer_mut("/proof/proof/V2/ns_index")
+            .expect("V2 namespace proof") = index.into();
+        let moved: NamespaceProof = serde_json::from_value(json).expect("still well-formed");
+
+        let result = namespace_transactions(&moved, &header, NAMESPACE);
+        assert!(
+            matches!(
+                result,
+                Err(EvidenceError::NamespaceIndex { proven, first: Some(0) })
+                    if proven as u64 == index
+            ),
+            "{index}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn decaf_v07_evidence_verifies() {
     let root_header: Header = fixture("availability_header_27953760.json");
     let proof: HeaderProof = fixture("light-client_header_27953760_27953759.json");
@@ -160,7 +190,10 @@ fn decaf_v07_evidence_verifies() {
     let txs = namespace_transactions(&ns_proof, &header, 3_313_939).expect("valid proof");
     assert_eq!(txs.iter().map(Vec::len).collect::<Vec<_>>(), [861]);
     let result = namespace_transactions(&ns_proof, &header, 3_313_940);
-    assert!(matches!(result, Err(EvidenceError::NamespaceProof(_))));
+    assert!(matches!(
+        result,
+        Err(EvidenceError::NamespaceIndex { first: None, .. })
+    ));
 }
 
 // Anchored inclusion.
@@ -218,7 +251,10 @@ fn anchored_inclusion_rejects_wrong_height() {
 #[test]
 fn anchored_inclusion_rejects_wrong_namespace() {
     let result = anchored(&commitment(BLOCK, NAMESPACE + 1, 0));
-    assert!(matches!(result, Err(EvidenceError::NamespaceProof(_))));
+    assert!(matches!(
+        result,
+        Err(EvidenceError::NamespaceIndex { first: None, .. })
+    ));
 }
 
 // End to end: the rules from hokulea-espresso-da around the verified evidence.

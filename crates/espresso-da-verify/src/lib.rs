@@ -35,6 +35,7 @@ use alloy_primitives::U256;
 use ark_ff::{BigInteger, PrimeField};
 use ark_serialize::CanonicalSerialize;
 use hokulea_espresso_da::EspressoDaCommitment;
+use vendor::espresso_types::{v0_6::AvidmGf2NsProof, NsProof};
 use vendor::hotshot_types::light_client::{hash_bytes_to_field, CircuitField};
 
 pub mod vendor;
@@ -67,6 +68,15 @@ pub enum EvidenceError {
     /// The namespace proof does not match the header or the namespace.
     #[error("namespace proof does not verify: {0:#}")]
     NamespaceProof(anyhow::Error),
+    /// The namespace proof is for another entry of the namespace table than the first one
+    /// holding the namespace.
+    #[error("namespace proof is for table entry {proven}, the namespace is first at {first:?}")]
+    NamespaceIndex {
+        /// The table entry the proof is for.
+        proven: usize,
+        /// The first table entry holding the namespace, if any.
+        first: Option<usize>,
+    },
 }
 
 /// Returns whether `block_comm_root`, from a light-client `NewState` event, is the
@@ -100,13 +110,29 @@ pub fn verify_header_at(
 
 /// Verifies `proof` against `header` and returns the payloads of `namespace`, in
 /// namespace order. A verified proof of absence yields no transactions.
+///
+/// A proof names the namespace table entry it is for, and upstream verification only
+/// checks that this entry holds `namespace`. The proof must be for the first such entry,
+/// so that a table holding the namespace twice cannot be proven from either one;
+/// otherwise [`EvidenceError::NamespaceIndex`].
 pub fn namespace_transactions(
     proof: &NamespaceProof,
     header: &Header,
     namespace: u32,
 ) -> Result<Vec<Vec<u8>>, EvidenceError> {
+    let namespace = NamespaceId::from(namespace);
+    // A trivial proof names no entry, and verification rejects the unsupported versions.
+    if let Some((NsProof::V2(AvidmGf2NsProof(ns_proof)), _)) = proof.contents() {
+        let first = header.ns_table().find_ns_id(&namespace).map(|ix| ix.0);
+        if first != Some(ns_proof.ns_index) {
+            return Err(EvidenceError::NamespaceIndex {
+                proven: ns_proof.ns_index,
+                first,
+            });
+        }
+    }
     let txs = proof
-        .verify(header, NamespaceId::from(namespace))
+        .verify(header, namespace)
         .map_err(EvidenceError::NamespaceProof)?;
     Ok(txs.into_iter().map(|tx| tx.into_payload()).collect())
 }
