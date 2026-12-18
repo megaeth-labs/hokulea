@@ -29,7 +29,7 @@
 //! functions must therefore already be verified.
 //!
 //! The crate is `no_std` + `alloc` and depends only on `alloy-primitives` and
-//! `async-trait`. Evidence verification (header and namespace proofs) lives in
+//! `async-trait` (plus `serde` behind the `serde` feature). Evidence verification (header and namespace proofs) lives in
 //! `hokulea-espresso-da-verify`.
 
 #![no_std]

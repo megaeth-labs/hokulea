@@ -31,6 +31,7 @@ pub fn is_espresso_body(body: &[u8]) -> bool {
 /// The L1 log a commitment is anchored to: a light-client `NewState` event, named by
 /// L1 block number and block-level log index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Anchor {
     /// L1 block number that contains the log.
     pub l1_block: u64,

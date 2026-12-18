@@ -7,7 +7,12 @@ edition = "2021"
 [dependencies]
 alloy-primitives.workspace = true
 async-trait.workspace = true
+serde = { workspace = true, features = ["derive"], optional = true }
 thiserror.workspace = true
+
+[features]
+# Serialize `Anchor` for witnesses that carry evidence locations.
+serde = ["dep:serde"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt"] }

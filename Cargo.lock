@@ -5523,6 +5523,7 @@ version = "0.1.0"
 dependencies = [
  "alloy-primitives",
  "async-trait",
+ "serde",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -5598,6 +5599,7 @@ dependencies = [
  "eigenda-cert",
  "hokulea-compute-proof",
  "hokulea-eigenda",
+ "hokulea-espresso-da",
  "kona-preimage",
  "kona-proof",
  "num",
@@ -5632,11 +5634,13 @@ dependencies = [
  "canoe-verifier-address-fetcher",
  "eigenda-cert",
  "hokulea-eigenda",
+ "hokulea-espresso-da",
  "hokulea-proof",
  "kona-genesis",
  "kona-preimage",
  "kona-proof",
  "kona-protocol",
+ "thiserror 2.0.21",
  "tokio",
  "tracing",
 ]
