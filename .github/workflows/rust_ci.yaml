@@ -153,6 +153,23 @@ jobs:
         run: RISC0_SKIP_BUILD=1 SP1_SKIP_PROGRAM_BUILD=true just lint-docs
       - name: doctest
         run: RISC0_SKIP_BUILD=1 SP1_SKIP_PROGRAM_BUILD=true just test-docs
+  espresso-da-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@v4
+      - uses: taiki-e/install-action@just
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+          workspaces: crates/espresso-da-verify
+      - name: fmt + lint + test
+        run: just test-espresso-da-verify
   unused-deps:
     runs-on: ubuntu-latest
     timeout-minutes: 5 # machete runs very quickly but need longer timeout to install the tools

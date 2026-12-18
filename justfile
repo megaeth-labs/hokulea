@@ -229,6 +229,11 @@ test-online:
 test-docs:
   cargo test --doc --all --locked
 
+# Check, lint and test the Espresso DA evidence verifier, which has its own workspace
+[group('test')]
+test-espresso-da-verify:
+  cd crates/espresso-da-verify && cargo fmt -- --check && cargo clippy --locked --all-targets -- -D warnings && cargo test --locked
+
 ############################## GET PARAMETERS #################################
 [group('local-env')]
 save-all-env env_file run_env_file block_number rollup_config_path='rollup.json' enclave='eigenda-devnet' chain_id='2151908':

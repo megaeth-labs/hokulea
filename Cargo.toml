@@ -16,7 +16,12 @@ members = [
     "crates/*",
     "example/preloader",
 ]
-exclude = ["vendor/steel", "vendor/revm-precompile-l1"]
+exclude = [
+    "vendor/steel",
+    "vendor/revm-precompile-l1",
+    # Own workspace and lockfile: espresso-network conflicts with the SP1 dependencies.
+    "crates/espresso-da-verify",
+]
 
 [profile.dev-client]
 inherits = "dev"

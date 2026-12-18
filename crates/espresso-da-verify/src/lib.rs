@@ -1,0 +1,135 @@
+//! Evidence verification for Espresso DA commitments, on top of the espresso-network
+//! crates pinned at rev `026fe70683e5a38baf07840f23d5b6a07bfc7dde`.
+//!
+//! The validity rules live in `hokulea-espresso-da`; this crate verifies the evidence
+//! those rules consume. For the L1-anchored path, [`verify_anchored_inclusion`] walks
+//! the chain of trust:
+//!
+//! 1. [`root_binds`]: the light-client `blockCommRoot` binds a block Merkle tree root.
+//! 2. [`verify_header_at`]: the committed Espresso header is a leaf under that root, at
+//!    the committed height.
+//! 3. [`namespace_transactions`]: the namespace's transactions belong to that header.
+//!
+//! Every failure here is an [`EvidenceError`] or `false`, never an
+//! [`Invalid`](hokulea_espresso_da::Invalid) verdict: the server retries and the guest
+//! aborts.
+//!
+//! # Why a separate workspace
+//!
+//! `espresso-types` requires `p3-maybe-rayon ^0.2`, which cannot coexist with the
+//! `=0.2.3-succinct` that the hokulea workspace locks through its SP1 dependencies.
+//! This crate is therefore excluded from the hokulea workspace and carries its own
+//! `Cargo.lock`, seeded from the espresso-network lockfile at the pinned revision.
+//! It depends on `hokulea-espresso-da` by path, so downstream crates can depend on
+//! both by the same git revision.
+
+use alloy_primitives::U256;
+use ark_ff::{BigInteger, PrimeField};
+use ark_serialize::CanonicalSerialize;
+use hokulea_espresso_da::EspressoDaCommitment;
+use hotshot_types::light_client::{hash_bytes_to_field, CircuitField};
+
+pub use espresso_types::{BlockMerkleCommitment, Header, NamespaceId};
+pub use light_client::consensus::{header::HeaderProof, namespace::NamespaceProof};
+
+/// Evidence that failed to verify. Never a reason to skip a commitment.
+#[derive(Debug, thiserror::Error)]
+pub enum EvidenceError {
+    /// The light-client state does not cover the committed block yet: its block Merkle
+    /// tree only commits blocks below `lc_block_height`. Retry with a newer state.
+    #[error(
+        "light client at height {lc_block_height} does not cover Espresso block {espresso_block}"
+    )]
+    LightClientBehind {
+        /// The committed Espresso block.
+        espresso_block: u64,
+        /// Block height of the light-client state.
+        lc_block_height: u64,
+    },
+    /// The block Merkle tree root is not the one the light client committed to.
+    #[error("block Merkle tree root does not bind the light-client blockCommRoot")]
+    RootMismatch,
+    /// The header is not a leaf of the given root at the expected height.
+    #[error("header proof does not verify: {0:#}")]
+    HeaderProof(anyhow::Error),
+    /// The namespace proof does not match the header or the namespace.
+    #[error("namespace proof does not verify: {0:#}")]
+    NamespaceProof(anyhow::Error),
+}
+
+/// Returns whether `block_comm_root`, from a light-client `NewState` event, is the
+/// digest of `bmt_root`.
+///
+/// Computes the digest the same way espresso-types derives the light-client state
+/// from a header: `hash_bytes_to_field` over the compressed serialization of the root,
+/// read as a canonical integer.
+pub fn root_binds(block_comm_root: U256, bmt_root: &BlockMerkleCommitment) -> bool {
+    let mut bytes = Vec::new();
+    if bmt_root.serialize_compressed(&mut bytes).is_err() {
+        return false;
+    }
+    let Ok(digest) = hash_bytes_to_field::<CircuitField>(&bytes) else {
+        return false;
+    };
+    U256::from_le_slice(&digest.into_bigint().to_bytes_le()) == block_comm_root
+}
+
+/// Verifies that the header in `proof` is the leaf at `height` under `root`, and
+/// returns it.
+pub fn verify_header_at(
+    proof: HeaderProof,
+    root: BlockMerkleCommitment,
+    height: u64,
+) -> Result<Header, EvidenceError> {
+    proof
+        .verify_at_height(root, height)
+        .map_err(EvidenceError::HeaderProof)
+}
+
+/// Verifies `proof` against `header` and returns the payloads of `namespace`, in
+/// namespace order. A verified proof of absence yields no transactions.
+pub fn namespace_transactions(
+    proof: &NamespaceProof,
+    header: &Header,
+    namespace: u32,
+) -> Result<Vec<Vec<u8>>, EvidenceError> {
+    let txs = proof
+        .verify(header, NamespaceId::from(namespace))
+        .map_err(EvidenceError::NamespaceProof)?;
+    Ok(txs.into_iter().map(|tx| tx.into_payload()).collect())
+}
+
+/// Verifies the evidence for commitment `c` against an L1 light-client state and
+/// returns the namespace's transactions, ready for
+/// [`select_frame`](hokulea_espresso_da::select_frame).
+///
+/// `lc_block_comm_root` and `lc_block_height` come from the anchored `NewState`.
+/// `bmt_root` is the block Merkle tree root of the Espresso header at
+/// `lc_block_height`; it need not be trusted, since it must bind `lc_block_comm_root`.
+///
+/// Checks, in order:
+/// 1. `c.espresso_block < lc_block_height`, since the tree at height `h` commits
+///    blocks `0..h`; otherwise [`EvidenceError::LightClientBehind`].
+/// 2. `bmt_root` binds `lc_block_comm_root`.
+/// 3. `header_proof` is the header at `c.espresso_block` under `bmt_root`.
+/// 4. `ns_proof` gives the transactions of `c.namespace` in that header.
+pub fn verify_anchored_inclusion(
+    lc_block_comm_root: U256,
+    lc_block_height: u64,
+    bmt_root: &BlockMerkleCommitment,
+    header_proof: HeaderProof,
+    ns_proof: &NamespaceProof,
+    c: &EspressoDaCommitment,
+) -> Result<Vec<Vec<u8>>, EvidenceError> {
+    if c.espresso_block >= lc_block_height {
+        return Err(EvidenceError::LightClientBehind {
+            espresso_block: c.espresso_block,
+            lc_block_height,
+        });
+    }
+    if !root_binds(lc_block_comm_root, bmt_root) {
+        return Err(EvidenceError::RootMismatch);
+    }
+    let header = verify_header_at(header_proof, *bmt_root, c.espresso_block)?;
+    namespace_transactions(ns_proof, &header, c.namespace)
+}
