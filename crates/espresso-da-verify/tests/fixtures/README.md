@@ -1,7 +1,11 @@
-# Espresso mainnet fixtures
+# Espresso fixtures
 
-Unmodified responses from the public Espresso mainnet query service,
-`https://query.main.net.espresso.network/v1`, fetched with plain HTTP GETs:
+Unmodified responses from the public Espresso query services, fetched with plain HTTP
+GETs. Mainnet headers are v0.6, decaf headers v0.7.
+
+## Mainnet
+
+From `https://query.main.net.espresso.network/v1`:
 
 | File | Endpoint |
 |------|----------|
@@ -19,3 +23,16 @@ Unmodified responses from the public Espresso mainnet query service,
   37992818 was picked from the namespace tables returned by
   `/availability/header/37992719/37992819`.
 - Namespace 33139 of header 38050417 holds 3 transactions.
+
+## Decaf testnet
+
+From `https://query.decaf.testnet.espresso.network/v1`:
+
+| File | Endpoint |
+|------|----------|
+| `availability_header_27953760.json` | `/availability/header/27953760` |
+| `light-client_header_27953760_27953759.json` | `/light-client/header/27953760/27953759` |
+| `light-client_namespace_27953759_3313939.json` | `/light-client/namespace/27953759/3313939` |
+
+- The header proof shows header 27953759 is a leaf under the root of header 27953760.
+- Namespace 3313939 of header 27953759 holds 1 transaction (861 bytes).

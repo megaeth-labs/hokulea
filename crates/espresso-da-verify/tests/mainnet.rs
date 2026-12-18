@@ -1,5 +1,7 @@
 //! Evidence verification against real Espresso mainnet data (see `fixtures/README.md`).
 
+mod common;
+
 use alloy_primitives::{Bytes, Log, LogData, B256, U256};
 use hokulea_espresso_da::{
     check_anchor, check_commitment, select_frame, Anchor, EspressoDaCommitment, Invalid, Params,
@@ -10,6 +12,8 @@ use hokulea_espresso_da_verify::{
     BlockMerkleCommitment, EvidenceError, Header, HeaderProof, NamespaceProof,
 };
 
+use common::{fixture, fixture_json};
+
 /// Height and `blockCommRoot` of a mainnet light-client state.
 const LC_HEIGHT: u64 = 37_992_819;
 const LC_ROOT: &str =
@@ -18,16 +22,6 @@ const LC_ROOT: &str =
 /// A block below `LC_HEIGHT` whose namespace 33139 holds 2 transactions.
 const BLOCK: u64 = 37_992_818;
 const NAMESPACE: u32 = 33_139;
-
-fn fixture<T: serde::de::DeserializeOwned>(name: &str) -> T {
-    serde_json::from_value(fixture_json(name)).unwrap_or_else(|e| panic!("parse {name}: {e}"))
-}
-
-fn fixture_json(name: &str) -> serde_json::Value {
-    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    let json = std::fs::read(&path).unwrap_or_else(|e| panic!("read {path}: {e}"));
-    serde_json::from_slice(&json).unwrap_or_else(|e| panic!("parse {path}: {e}"))
-}
 
 fn lc_root() -> U256 {
     U256::from_str_radix(LC_ROOT, 10).expect("decimal constant")
@@ -152,6 +146,20 @@ fn tampered_namespace_proof_rejected() {
     let header = header_proof().header().clone();
     assert!(namespace_transactions(&ns_proof(), &header, NAMESPACE).is_ok());
     let result = namespace_transactions(&tampered, &header, NAMESPACE);
+    assert!(matches!(result, Err(EvidenceError::NamespaceProof(_))));
+}
+
+#[test]
+fn decaf_v07_evidence_verifies() {
+    let root_header: Header = fixture("availability_header_27953760.json");
+    let proof: HeaderProof = fixture("light-client_header_27953760_27953759.json");
+    let ns_proof: NamespaceProof = fixture("light-client_namespace_27953759_3313939.json");
+
+    let header = verify_header_at(proof, root_header.block_merkle_tree_root(), 27_953_759)
+        .expect("valid proof");
+    let txs = namespace_transactions(&ns_proof, &header, 3_313_939).expect("valid proof");
+    assert_eq!(txs.iter().map(Vec::len).collect::<Vec<_>>(), [861]);
+    let result = namespace_transactions(&ns_proof, &header, 3_313_940);
     assert!(matches!(result, Err(EvidenceError::NamespaceProof(_))));
 }
 
