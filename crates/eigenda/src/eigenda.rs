@@ -375,24 +375,15 @@ where
     }
 
     fn seed_activation_phase(&mut self, phase: ActivationPhase) -> PipelineResult<()> {
-        // A pending Espresso commitment was read before the reset's base. Whether the inbox
-        // serves it again depends on the inbox's phase handling, so neither dropping nor
-        // keeping it is known to match op-node: halt rather than risk skipping its frame or
-        // deriving it twice.
-        if let Some((_, l1_inclusion_bn)) = &self.espresso_commitment {
-            error!(
-                "Hokulea halts at a reset with a pending Espresso DA commitment from L1 block {}",
-                l1_inclusion_bn
-            );
-            return Err(PipelineError::Provider(format!(
-                "reset with a pending Espresso DA commitment from L1 block {l1_inclusion_bn}"
-            ))
-            .crit());
-        }
         // A pending certified commitment was read before the reset's base, which the inbox no
         // longer serves under the recovered phase. Only certified items set it, so the legacy
         // path keeps its behaviour.
         self.certified_commitment = None;
+        // A pending Espresso commitment is dropped for the same reason, as op-node drops its
+        // pending commitment on reset: kona's L1 retrieval restarts at the reset's base and
+        // reads every L1 block from there again, in every phase, so the commitment's block is
+        // read again if it is at or after the base. Retrying it would derive its frame twice.
+        self.espresso_commitment = None;
         self.ethereum_source.seed_activation_phase(phase)
     }
 
@@ -2206,37 +2197,62 @@ mod tests {
         );
     }
 
-    /// A reset cannot tell whether the inbox serves a pending Espresso commitment again, so it
-    /// halts instead of dropping or keeping it.
+    /// A reset drops a pending Espresso commitment: kona reads the inbox again from the reset's
+    /// base, so replaying the commitment's block derives its frame exactly once.
     #[tokio::test]
-    async fn reset_with_a_pending_espresso_commitment_halts() {
-        let mut source = espresso_source(vec![
+    async fn reset_drops_a_pending_espresso_commitment_and_the_replay_derives_it_once() {
+        let block = vec![
             legacy(espresso_calldata(&ESPRESSO)),
             legacy(Bytes::from_static(NOT_ALTDA)),
-        ]);
-        inclusion(&mut source)
-            .txs_faults
-            .push_back(TestHokuleaProviderError::Preimage);
-        assert!(source.next(&BLOCK_INFO, BATCHER_ADDRESS).await.is_err());
-        assert!(source.espresso_commitment.is_some());
+        ];
+        // What kona serves after the reset. A source following block certification is cleared
+        // by the seed, so the base is read afresh; one that does not is left open, so it first
+        // serves the rest of the interrupted block, then reads the base afresh.
+        let replays = [
+            ("certification followed", block.clone()),
+            (
+                "certification not followed",
+                [&block[1..], &block[..]].concat(),
+            ),
+        ];
+        for (case, replay) in replays {
+            let mut source = espresso_source(block.clone());
+            inclusion(&mut source)
+                .txs_faults
+                .push_back(TestHokuleaProviderError::Preimage);
+            assert!(
+                source.next(&BLOCK_INFO, BATCHER_ADDRESS).await.is_err(),
+                "{case}"
+            );
+            assert!(source.espresso_commitment.is_some(), "{case}");
 
-        assert!(matches!(
-            source.seed_activation_phase(ActivationPhase::Unscheduled),
-            Err(PipelineErrorKind::Critical(PipelineError::Provider(_)))
-        ));
-        // The commitment is still pending and the inbox was not reseeded.
-        assert!(source.espresso_commitment.is_some());
-        assert_eq!(source.ethereum_source.seeded_phase, None);
+            source
+                .seed_activation_phase(ActivationPhase::Unscheduled)
+                .unwrap();
+            assert!(source.espresso_commitment.is_none(), "{case}");
+            assert_eq!(
+                source.ethereum_source.seeded_phase,
+                Some(ActivationPhase::Unscheduled),
+                "{case}"
+            );
 
-        // Without a pending commitment the reset proceeds.
-        assert_eq!(
-            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
-            Ok(espresso_frame())
-        );
-        assert_eq!(
-            source.seed_activation_phase(ActivationPhase::Unscheduled),
-            Ok(())
-        );
+            source.ethereum_source.items = replay.into();
+            let mut derived = Vec::new();
+            loop {
+                match source.next(&BLOCK_INFO, BATCHER_ADDRESS).await {
+                    Ok(item) => derived.push(item),
+                    Err(e) => {
+                        assert_eq!(e, PipelineError::Eof.temp(), "{case}");
+                        break;
+                    }
+                }
+            }
+            let frames = derived
+                .iter()
+                .filter(|item| **item == espresso_frame())
+                .count();
+            assert_eq!(frames, 1, "{case}: {derived:?}");
+        }
     }
 
     /// Clearing abandons the block's remaining inbox data, a pending Espresso commitment with it.
