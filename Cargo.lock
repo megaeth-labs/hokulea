@@ -5506,6 +5506,7 @@ dependencies = [
  "alloy-rlp",
  "async-trait",
  "eigenda-cert",
+ "hokulea-espresso-da",
  "kona-derive",
  "kona-genesis",
  "kona-protocol",
