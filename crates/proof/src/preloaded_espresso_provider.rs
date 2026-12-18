@@ -110,19 +110,22 @@ mod tests {
         block_comm_root: U256::from_limbs([43, 0, 0, 0]),
     };
 
-    /// Accepts a witness whose root is the covering state's and returns its namespace proof as
-    /// the single transaction.
-    #[derive(Debug, Clone)]
-    struct RootVerifier;
+    /// Marks a witness the [StubVerifier] accepts.
+    const ACCEPT: u8 = 0xac;
 
-    impl EspressoProofVerifier for RootVerifier {
+    /// A stub that verifies nothing: it accepts a witness whose header proof is the single
+    /// byte [ACCEPT] and returns its namespace proof as the single transaction.
+    #[derive(Debug, Clone)]
+    struct StubVerifier;
+
+    impl EspressoProofVerifier for StubVerifier {
         fn verify(
             witness: &EspressoInclusionWitness,
             _: &EspressoDaCommitment,
-            coverage: &NewState,
+            _: &NewState,
         ) -> Result<Vec<Vec<u8>>, String> {
-            if witness.lc_bmt_root != coverage.block_comm_root.to_be_bytes::<32>() {
-                return Err("root does not match the covering state".to_string());
+            if witness.header_proof != [ACCEPT] {
+                return Err("witness is not marked as accepted".to_string());
             }
             Ok(vec![witness.namespace_proof.clone()])
         }
@@ -147,8 +150,8 @@ mod tests {
                 l1_block: 2_010,
                 log_index: 1,
             },
-            lc_bmt_root: COVERING.block_comm_root.to_be_bytes::<32>().to_vec(),
-            header_proof: vec![0xee],
+            lc_bmt_root: vec![0xbb],
+            header_proof: vec![ACCEPT],
             namespace_proof: tx.to_vec(),
         }
     }
@@ -156,7 +159,7 @@ mod tests {
     #[tokio::test]
     async fn replays_witnesses_in_order_then_runs_out() {
         let (first, second) = (commitment(10_200), commitment(10_201));
-        let mut provider = PreloadedEspressoInclusionProvider::<RootVerifier>::new(vec![
+        let mut provider = PreloadedEspressoInclusionProvider::<StubVerifier>::new(vec![
             witness(&first, b"first"),
             witness(&second, b"second"),
         ]);
@@ -179,7 +182,7 @@ mod tests {
     #[tokio::test]
     async fn refuses_witnesses_out_of_order() {
         let (first, second) = (commitment(10_200), commitment(10_201));
-        let mut provider = PreloadedEspressoInclusionProvider::<RootVerifier>::new(vec![
+        let mut provider = PreloadedEspressoInclusionProvider::<StubVerifier>::new(vec![
             witness(&first, b"first"),
             witness(&second, b"second"),
         ]);
@@ -200,17 +203,16 @@ mod tests {
     #[tokio::test]
     async fn verifier_rejection_is_critical() {
         let c = commitment(10_200);
-        let mut provider =
-            PreloadedEspressoInclusionProvider::<RootVerifier>::new(vec![witness(&c, b"tx")]);
-        let other_state = NewState {
-            block_comm_root: U256::from(44),
-            ..COVERING
+        let rejected = EspressoInclusionWitness {
+            header_proof: vec![!ACCEPT],
+            ..witness(&c, b"tx")
         };
+        let mut provider = PreloadedEspressoInclusionProvider::<StubVerifier>::new(vec![rejected]);
 
-        let err = provider.transactions(&c, &other_state).await.unwrap_err();
+        let err = provider.transactions(&c, &COVERING).await.unwrap_err();
         assert_eq!(
             err,
-            PreloadedEspressoError::Rejected("root does not match the covering state".to_string())
+            PreloadedEspressoError::Rejected("witness is not marked as accepted".to_string())
         );
         assert!(matches!(
             HokuleaErrorKind::from(err),
