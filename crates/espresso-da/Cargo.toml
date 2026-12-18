@@ -1,0 +1,9 @@
+[package]
+name = "hokulea-espresso-da"
+description = "Espresso DA commitment codec, network parameters and validity rules"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+alloy-primitives.workspace = true
+thiserror.workspace = true

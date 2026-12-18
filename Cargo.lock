@@ -5517,6 +5517,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "hokulea-espresso-da"
+version = "0.1.0"
+dependencies = [
+ "alloy-primitives",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "hokulea-example-preloader"
 version = "0.1.1"
 dependencies = [
