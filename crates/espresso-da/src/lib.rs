@@ -6,17 +6,19 @@
 //!
 //! # Verdicts
 //!
-//! A commitment is routed with [`is_espresso_body`], then checked in four steps, so
-//! that callers can fetch evidence in between:
+//! Callers SHOULD use [`resolve`]: it is the single source of truth for the rule
+//! order. It takes a commitment body routed with [`is_espresso_body`], requests
+//! evidence through the [`Evidence`] trait only when the preceding rules pass, and
+//! returns a [`Verdict`]: the frame, or [`Verdict::Skip`] (op-node gets HTTP 418 from
+//! the server and hokulea discards the commitment).
+//!
+//! The steps `resolve` runs stay public for tests and diagnostics:
 //!
 //! 0. [`parse`]: decodes the body; a body that does not decode is skipped.
 //! 1. [`check_commitment`]: rules that need only the commitment and the L1 block that
 //!    included it.
 //! 2. [`check_anchor`]: rules that need the L1 log the commitment's anchor names.
 //! 3. [`select_frame`]: picks the frame out of the namespace's transactions.
-//!
-//! Each step returns [`Invalid`] when the commitment must be skipped: op-node gets
-//! HTTP 418 from the server and hokulea discards the commitment.
 //!
 //! # Safety contract
 //!
@@ -26,8 +28,9 @@
 //! retries, and the guest treats it as a critical error. Inputs passed to the rule
 //! functions must therefore already be verified.
 //!
-//! The crate is `no_std` + `alloc` and depends only on `alloy-primitives`. Evidence
-//! verification (header and namespace proofs) lives in `hokulea-espresso-da-verify`.
+//! The crate is `no_std` + `alloc` and depends only on `alloy-primitives` and
+//! `async-trait`. Evidence verification (header and namespace proofs) lives in
+//! `hokulea-espresso-da-verify`.
 
 #![no_std]
 
@@ -37,6 +40,7 @@ mod commitment;
 mod new_state;
 mod params;
 mod rules;
+mod verdict;
 
 pub use commitment::{
     is_espresso_body, Anchor, DecodeError, EspressoDaCommitment, BODY_LEN, GENERIC_COMMITMENT_TYPE,
@@ -45,3 +49,4 @@ pub use commitment::{
 pub use new_state::{NewState, NEW_STATE_TOPIC};
 pub use params::Params;
 pub use rules::{check_anchor, check_commitment, parse, select_frame, Invalid};
+pub use verdict::{resolve, Evidence, Verdict};

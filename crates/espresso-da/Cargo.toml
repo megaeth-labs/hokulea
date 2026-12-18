@@ -6,4 +6,8 @@ edition = "2021"
 
 [dependencies]
 alloy-primitives.workspace = true
+async-trait.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt"] }
