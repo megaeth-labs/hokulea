@@ -21,6 +21,13 @@ const POSITION_AT: usize = 14;
 const ANCHOR_L1_BLOCK_AT: usize = 18;
 const ANCHOR_LOG_INDEX_AT: usize = 26;
 
+/// Returns whether a generic commitment body (after the [`GENERIC_COMMITMENT_TYPE`]
+/// byte) belongs to Espresso DA. This is the routing decision; everything it accepts
+/// gets an Espresso verdict.
+pub fn is_espresso_body(body: &[u8]) -> bool {
+    body.first() == Some(&LAYER_BYTE)
+}
+
 /// The L1 log a commitment is anchored to: a light-client `NewState` event, named by
 /// L1 block number and block-level log index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -6,9 +6,10 @@
 //!
 //! # Verdicts
 //!
-//! A commitment is checked in three steps, so that callers can fetch evidence in
-//! between:
+//! A commitment is routed with [`is_espresso_body`], then checked in four steps, so
+//! that callers can fetch evidence in between:
 //!
+//! 0. [`parse`]: decodes the body; a body that does not decode is skipped.
 //! 1. [`check_commitment`]: rules that need only the commitment and the L1 block that
 //!    included it.
 //! 2. [`check_anchor`]: rules that need the L1 log the commitment's anchor names.
@@ -25,8 +26,8 @@
 //! retries, and the guest treats it as a critical error. Inputs passed to the rule
 //! functions must therefore already be verified.
 //!
-//! The crate is `no_std` + `alloc` and depends only on `alloy-primitives`. Verifying
-//! the evidence itself (header and namespace proofs) is left to the caller.
+//! The crate is `no_std` + `alloc` and depends only on `alloy-primitives`. Evidence
+//! verification (header and namespace proofs) lives in `hokulea-espresso-da-verify`.
 
 #![no_std]
 
@@ -38,9 +39,9 @@ mod params;
 mod rules;
 
 pub use commitment::{
-    Anchor, DecodeError, EspressoDaCommitment, BODY_LEN, GENERIC_COMMITMENT_TYPE, LAYER_BYTE,
-    VERSION_V1,
+    is_espresso_body, Anchor, DecodeError, EspressoDaCommitment, BODY_LEN, GENERIC_COMMITMENT_TYPE,
+    LAYER_BYTE, VERSION_V1,
 };
 pub use new_state::{NewState, NEW_STATE_TOPIC};
 pub use params::Params;
-pub use rules::{check_anchor, check_commitment, select_frame, Invalid};
+pub use rules::{check_anchor, check_commitment, parse, select_frame, Invalid};

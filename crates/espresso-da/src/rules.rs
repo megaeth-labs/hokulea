@@ -2,8 +2,9 @@
 //!
 //! The rules run in this order; the first failure is the verdict:
 //!
-//! | # | Rule                     | Function             |
-//! |---|--------------------------|----------------------|
+//! | # | Rule                               | Function             |
+//! |---|------------------------------------|----------------------|
+//! | 0 | [`Invalid::Malformed`]             | [`parse`]            |
 //! | 1 | [`Invalid::AnchorAfterInclusion`]  | [`check_commitment`] |
 //! | 2 | [`Invalid::AnchorTooOld`]          | [`check_commitment`] |
 //! | 3 | [`Invalid::BlockBeforeActivation`] | [`check_commitment`] |
@@ -22,12 +23,16 @@
 //! that failed, a proof that did not check) as [`Invalid`] lets an untrusted provider
 //! censor a valid commitment.
 
-use crate::{EspressoDaCommitment, NewState, Params};
+use crate::{is_espresso_body, DecodeError, EspressoDaCommitment, NewState, Params};
 use alloy_primitives::Log;
 
 /// Why a commitment must be skipped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, thiserror::Error)]
 pub enum Invalid {
+    /// The body carries the Espresso layer byte but does not decode: unknown version,
+    /// too short, or trailing bytes.
+    #[error("malformed Espresso DA commitment body")]
+    Malformed,
     /// The anchor's L1 block is after the L1 block that includes the commitment.
     #[error("anchor L1 block is after the inclusion block")]
     AnchorAfterInclusion,
@@ -47,6 +52,29 @@ pub enum Invalid {
     /// The namespace has no transaction at the commitment's position.
     #[error("no transaction at the committed position")]
     NoSuchTransaction,
+}
+
+/// Decodes a commitment body posted by the batcher (rule 0).
+///
+/// Anyone can post bytes to the batcher inbox, so a body that does not decode must
+/// be skipped, not retried: every [`DecodeError`] becomes [`Invalid::Malformed`].
+/// Use [`EspressoDaCommitment::decode`] where the precise reason matters.
+///
+/// Contract: the caller routes with [`is_espresso_body`] first and calls `parse` only
+/// on bodies it accepts. A body of another DA layer is not ours to judge, so it must
+/// never get an Espresso verdict. Debug builds assert the contract; release builds
+/// report such a body as [`Invalid::Malformed`] rather than panicking in the caller.
+pub fn parse(body: &[u8]) -> Result<EspressoDaCommitment, Invalid> {
+    debug_assert!(
+        is_espresso_body(body),
+        "parse called on a body of another DA layer"
+    );
+    EspressoDaCommitment::decode(body).map_err(|e| match e {
+        DecodeError::WrongLayer(_)
+        | DecodeError::UnknownVersion(_)
+        | DecodeError::WrongLength(_)
+        | DecodeError::TrailingBytes(_) => Invalid::Malformed,
+    })
 }
 
 /// Checks the rules that need only the commitment and the L1 block that included it
@@ -119,7 +147,7 @@ pub fn select_frame<'a, T: AsRef<[u8]>>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Anchor, NEW_STATE_TOPIC};
+    use crate::{Anchor, BODY_LEN, LAYER_BYTE, NEW_STATE_TOPIC};
     use alloc::vec;
     use alloc::vec::Vec;
     use alloy_primitives::{Address, Bytes, LogData, B256, U256};
@@ -155,6 +183,53 @@ mod tests {
                 Bytes::from(U256::from(42u64).to_be_bytes::<32>().to_vec()),
             ),
         }
+    }
+
+    // Rule 0.
+
+    #[test]
+    fn parse_accepts_valid_body() {
+        let c = commitment(PARAMS.first_block, 1_000);
+        assert_eq!(parse(&c.encode()), Ok(c));
+    }
+
+    #[test]
+    fn malformed_unknown_version() {
+        let mut body = commitment(PARAMS.first_block, 1_000).encode();
+        body[1] = 0x02;
+        assert_eq!(parse(&body), Err(Invalid::Malformed));
+    }
+
+    #[test]
+    fn malformed_short_body() {
+        let body = commitment(PARAMS.first_block, 1_000).encode();
+        assert_eq!(parse(&body[..BODY_LEN - 1]), Err(Invalid::Malformed));
+        assert_eq!(parse(&[LAYER_BYTE]), Err(Invalid::Malformed));
+    }
+
+    #[test]
+    fn malformed_long_body() {
+        let mut long = [0u8; BODY_LEN + 1];
+        long[..BODY_LEN].copy_from_slice(&commitment(PARAMS.first_block, 1_000).encode());
+        assert_eq!(parse(&long), Err(Invalid::Malformed));
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "another DA layer")]
+    fn parse_asserts_routing_contract() {
+        let mut body = commitment(PARAMS.first_block, 1_000).encode();
+        body[0] = 0x00;
+        let _ = parse(&body);
+    }
+
+    #[test]
+    fn routes_on_layer_byte() {
+        let body = commitment(PARAMS.first_block, 1_000).encode();
+        assert!(is_espresso_body(&body));
+        assert!(is_espresso_body(&[LAYER_BYTE]));
+        assert!(!is_espresso_body(&[0x00]));
+        assert!(!is_espresso_body(&[]));
     }
 
     // Rule 1.
