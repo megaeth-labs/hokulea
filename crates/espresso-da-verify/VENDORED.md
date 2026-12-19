@@ -51,6 +51,11 @@ name; `x.rs` next to `x/` stands for upstream `x/mod.rs`.
   unchanged.
 - **Parallelism.** `par_iter` in VID is `iter`, and `jf-merkle-tree` is built without
   its default `parallel` feature.
+- **Untrusted lengths.** `NsProof::ns_proof` (the namespace Merkle path) deserializes
+  through `src/ark_lengths.rs`, which rejects any ark-serialize `Vec` length whose
+  elements cannot fit in the bytes after it before ark-serialize allocates for it.
+  Upstream aborts the process on such a length; here it is a serde error. Encodings
+  are unchanged, and every input rejected this way upstream rejects too (or aborts on).
 - **Pruning.** Builders, construction, state transitions, query types, logging and
   upstream tests are removed. `StakeTableState` is an uninhabited type: a header only
   carries its commitment, which depends on the tag alone.
@@ -70,8 +75,9 @@ on the fixtures; no VBS envelope is tested.
   (`MUTATIONS_PER_DOC`, default 150 per document). Wherever either side accepts, both
   accept with identical transactions and intermediate values; the vendored side may
   reject only an unsupported version on its own, and never panics where upstream does
-  not. Bit flips that turn a small ark-serialize length into a huge one are skipped:
-  both sides then abort in `Vec::with_capacity`, which cannot be compared.
+  not. The vendored side runs every mutation. Upstream skips the mutations that
+  `check_ark_lengths` rejects, since it would abort in `Vec::with_capacity`; the
+  vendored side must reject those at parsing.
 
 ## Re-vendoring
 

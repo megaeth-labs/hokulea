@@ -3,6 +3,8 @@
 //
 // Kept: `NsProof` and `NsAvidmGf2Scheme::verify_namespace_proof`.
 // Removed: `NsAvidmGf2Scheme::namespace_proof` and the tests.
+// Changed: `ns_proof` deserializes through `crate::ark_lengths`, which checks its
+// ark-serialize lengths first.
 
 use jf_merkle_tree::MerkleTreeScheme;
 use serde::{Deserialize, Serialize};
@@ -26,6 +28,7 @@ pub struct NsProof {
     #[serde(with = "base64_bytes")]
     pub ns_payload: Vec<u8>,
     /// The merkle proof of the namespace payload against the namespaced VID commitment.
+    #[serde(deserialize_with = "crate::ark_lengths::deserialize_merkle_proof")]
     pub ns_proof: MerkleProof,
 }
 

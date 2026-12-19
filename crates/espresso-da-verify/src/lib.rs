@@ -14,6 +14,13 @@
 //! [`Invalid`](hokulea_espresso_da::Invalid) verdict: the server retries and the guest
 //! aborts.
 //!
+//! # Untrusted lengths
+//!
+//! Deserializing the evidence types checks the ark-serialize `Vec` lengths inside them
+//! first, so a corrupted length is a deserialization error rather than a process abort
+//! on a failed allocation. [`check_ark_lengths`] runs the same check on query-service
+//! JSON, for callers that deserialize it with the upstream types.
+//!
 //! # Vendored subset
 //!
 //! `espresso-types`, `hotshot-types` and `light-client` cannot link into a zkVM guest:
@@ -38,8 +45,10 @@ use hokulea_espresso_da::EspressoDaCommitment;
 use vendor::espresso_types::{v0_6::AvidmGf2NsProof, NsProof};
 use vendor::hotshot_types::light_client::{hash_bytes_to_field, CircuitField};
 
+mod ark_lengths;
 pub mod vendor;
 
+pub use ark_lengths::{check_ark_lengths, ArkLengthError};
 pub use vendor::{
     espresso_types::{BlockMerkleCommitment, Header, NamespaceId},
     light_client::consensus::{header::HeaderProof, namespace::NamespaceProof},

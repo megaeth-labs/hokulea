@@ -333,11 +333,11 @@ struct Tally {
     both_reject_same_stage: usize,
     both_reject_other_stage: usize,
     unsupported_only_vendored_rejects: usize,
+    oversized_length_only_vendored_runs: usize,
 }
 
 /// Mutates one JSON value of `doc` and returns a category for the mutation: the
-/// value's pointer, with array indices replaced by `#`. `None` if nothing changed or
-/// the mutation is skipped.
+/// value's pointer, with array indices replaced by `#`. `None` if nothing changed.
 fn mutate(rng: &mut StdRng, doc: &mut Value) -> Option<String> {
     let mut leaves = Vec::new();
     let mut keys = Vec::new();
@@ -428,36 +428,29 @@ fn mutated_leaf(rng: &mut StdRng, leaf: &Value) -> Option<Value> {
                 _ => x.to_string().into(),
             }
         }
-        Value::String(s) => mutated_string(rng, s)?.into(),
+        Value::String(s) => mutated_string(rng, s).into(),
         Value::Bool(b) => (!b).into(),
         Value::Null => 0u64.into(),
         Value::Array(_) | Value::Object(_) => Value::Null,
     })
 }
 
-/// `None` for a mutation that is skipped, see [`grows_a_length_prefix`].
-fn mutated_string(rng: &mut StdRng, s: &str) -> Option<String> {
+fn mutated_string(rng: &mut StdRng, s: &str) -> String {
     if let Ok(tb64) = TaggedBase64::parse(s) {
         let tag = tb64.tag();
         let mut value = tb64.value();
         match rng.gen_range(0..3) {
-            0 if !value.is_empty() => {
-                let before = value.clone();
-                let at = flip_bit(rng, &mut value);
-                if grows_a_length_prefix(&before, &value, at) {
-                    return None;
-                }
-            }
+            0 if !value.is_empty() => flip_bit(rng, &mut value),
             1 => {
                 const TAGS: [&str; 5] = ["HASH", "AvidMCommit", "AvidmGf2Commit", "FIELD", "X"];
                 let other = TAGS[rng.gen_range(0..TAGS.len())];
-                return Some(TaggedBase64::new(other, &value).expect("tag").to_string());
+                return TaggedBase64::new(other, &value).expect("tag").to_string();
             }
             _ => {
                 value.pop();
             }
         }
-        return Some(TaggedBase64::new(&tag, &value).expect("tag").to_string());
+        return TaggedBase64::new(&tag, &value).expect("tag").to_string();
     }
     if let Some(hex) = s.strip_prefix("0x") {
         let mut digits: Vec<u8> = hex.bytes().collect();
@@ -467,53 +460,24 @@ fn mutated_string(rng: &mut StdRng, s: &str) -> Option<String> {
         } else {
             digits.push(b'1');
         }
-        return Some(format!("0x{}", String::from_utf8(digits).expect("ascii")));
+        return format!("0x{}", String::from_utf8(digits).expect("ascii"));
     }
     if let Ok(mut bytes) = STANDARD.decode(s) {
         match rng.gen_range(0..3) {
-            0 if !bytes.is_empty() => {
-                let before = bytes.clone();
-                let at = flip_bit(rng, &mut bytes);
-                if grows_a_length_prefix(&before, &bytes, at) {
-                    return None;
-                }
-            }
+            0 if !bytes.is_empty() => flip_bit(rng, &mut bytes),
             1 => bytes.push(rng.gen()),
             _ => {
                 bytes.pop();
             }
         }
-        return Some(STANDARD.encode(bytes));
+        return STANDARD.encode(bytes);
     }
-    Some(format!("{s}0"))
+    format!("{s}0")
 }
 
-/// Flips one bit and returns the index of its byte.
-fn flip_bit(rng: &mut StdRng, bytes: &mut [u8]) -> usize {
+fn flip_bit(rng: &mut StdRng, bytes: &mut [u8]) {
     let i = rng.gen_range(0..bytes.len());
     bytes[i] ^= 1 << rng.gen_range(0..8);
-    i
-}
-
-/// Whether the flip at byte `at` turned a small little-endian `u64` into a huge one.
-///
-/// Such a value is most likely an ark-serialize `Vec` length, and both upstream and the
-/// vendored subset (the same jellyfish and ark-serialize code) then call
-/// `Vec::with_capacity` with it, which aborts the process instead of returning an error.
-/// An abort cannot be compared, so these mutations are skipped. The bound is the element
-/// count times the element size: 2^20 keeps the largest such allocation far below a CI
-/// runner's memory, while real proofs hold a few hundred elements at most. Hash and field
-/// bytes rarely form a `u64` below 2^20, so this skips little else.
-fn grows_a_length_prefix(before: &[u8], after: &[u8], at: usize) -> bool {
-    const SMALL: u64 = 1 << 20;
-    let word = |bytes: &[u8], start: usize| {
-        u64::from_le_bytes(bytes[start..start + 8].try_into().expect("8 bytes"))
-    };
-    let first = at.saturating_sub(7);
-    let last = at.min(before.len().saturating_sub(8));
-    (first..=last)
-        .filter(|start| start + 8 <= before.len())
-        .any(|start| word(before, start) < SMALL && word(after, start) >= SMALL)
 }
 
 /// Whether the mutation at `pointer` made the header use a version the vendored subset
@@ -544,6 +508,10 @@ fn is_unsupported_version(doc: &Value, pointer: &str) -> bool {
 /// it does not read (see `is_unsupported_version`). The vendored side may reject at another stage (for
 /// example, it fails to parse unsupported variants that upstream parses and then
 /// rejects), but never panics where upstream does not.
+///
+/// The vendored side runs every mutation. Upstream does not run the ones
+/// `check_ark_lengths` rejects, where it would abort the process in
+/// `Vec::with_capacity`; the vendored side must fail to parse those.
 #[test]
 fn mutations_get_the_same_verdict() {
     let mutations = std::env::var("MUTATIONS_PER_DOC")
@@ -553,7 +521,7 @@ fn mutations_get_the_same_verdict() {
     let mut rng = StdRng::seed_from_u64(SEED);
     let mut tallies: BTreeMap<String, Tally> = BTreeMap::new();
     let mut total = Tally::default();
-    let mut skipped = 0;
+    let mut unchanged = 0;
 
     for s in &SCENARIOS {
         let docs = s.docs();
@@ -564,10 +532,24 @@ fn mutations_get_the_same_verdict() {
             for _ in 0..mutations {
                 let mut mutated = docs.clone();
                 let Some(cat) = mutate(&mut rng, mutated.0[doc].as_mut().expect("doc")) else {
-                    skipped += 1;
+                    unchanged += 1;
                     continue;
                 };
                 let vendored = guarded(|| run_vendored(&mutated, s));
+                let tally = tallies
+                    .entry(format!("{} {}", s.name, cat_prefix(doc, &cat)))
+                    .or_default();
+                let mutated_doc = mutated.0[doc].as_ref().expect("doc");
+                if vendored::check_ark_lengths(mutated_doc).is_err() {
+                    assert_eq!(
+                        vendored.result,
+                        Err(PARSE_STAGE[doc]),
+                        "{} doc {doc} {cat}",
+                        s.name
+                    );
+                    tally.oversized_length_only_vendored_runs += 1;
+                    continue;
+                }
                 let upstream = guarded(|| run_upstream(&mutated, s));
 
                 let context =
@@ -582,9 +564,6 @@ fn mutations_get_the_same_verdict() {
                     }
                 }
 
-                let tally = tallies
-                    .entry(format!("{} {}", s.name, cat_prefix(doc, &cat)))
-                    .or_default();
                 let counter = match (&vendored.result, &upstream.result) {
                     (Ok(v), Ok(u)) => {
                         assert_eq!(v, u, "{}", context());
@@ -593,11 +572,7 @@ fn mutations_get_the_same_verdict() {
                     (Err(v), Err(u)) if v == u => &mut tally.both_reject_same_stage,
                     (Err(Stage::Panic), _) => panic!("only vendored panics: {}", context()),
                     (Err(v), _)
-                        if *v == PARSE_STAGE[doc]
-                            && is_unsupported_version(
-                                mutated.0[doc].as_ref().expect("doc"),
-                                &cat,
-                            ) =>
+                        if *v == PARSE_STAGE[doc] && is_unsupported_version(mutated_doc, &cat) =>
                     {
                         &mut tally.unsupported_only_vendored_rejects
                     }
@@ -615,11 +590,15 @@ fn mutations_get_the_same_verdict() {
         total.both_reject_same_stage += t.both_reject_same_stage;
         total.both_reject_other_stage += t.both_reject_other_stage;
         total.unsupported_only_vendored_rejects += t.unsupported_only_vendored_rejects;
+        total.oversized_length_only_vendored_runs += t.oversized_length_only_vendored_runs;
     }
-    eprintln!("total: {total:?}, skipped mutations: {skipped}");
-    // The mutations reach both verdicts, so the comparison above discriminates.
+    eprintln!("total: {total:?}, unchanged values: {unchanged}");
+    // The mutations reach both verdicts, so the comparison above discriminates, and
+    // they reach oversized lengths.
     assert!(
-        total.both_accept > 0 && total.both_reject_same_stage > 0,
+        total.both_accept > 0
+            && total.both_reject_same_stage > 0
+            && total.oversized_length_only_vendored_runs > 0,
         "{total:?}"
     );
 }
