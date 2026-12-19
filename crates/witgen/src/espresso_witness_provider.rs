@@ -26,6 +26,10 @@ pub trait EspressoWitnessFetcher {
     ) -> Result<EspressoInclusionWitness, Self::Error>;
 }
 
+/// How many witnesses in a row may fail verification for one commitment before
+/// [RecordingEspressoInclusionProvider] gives up on it.
+pub const MAX_CONSECUTIVE_REJECTIONS: u32 = 3;
+
 /// Why [RecordingEspressoInclusionProvider] cannot serve evidence.
 #[derive(Debug, thiserror::Error)]
 pub enum RecordingEspressoError<E> {
@@ -33,9 +37,16 @@ pub enum RecordingEspressoError<E> {
     #[error("Espresso witness fetch failed: {0}")]
     Fetch(E),
     /// The fetched witness does not verify. The source is untrusted, so the commitment is
-    /// retried, as the alt-DA server retries it.
+    /// retried, as the alt-DA server retries it, until [RejectedRepeatedly](Self::RejectedRepeatedly).
     #[error("fetched Espresso witness does not verify: {0}")]
     Rejected(String),
+    /// The last [MAX_CONSECUTIVE_REJECTIONS] witnesses fetched for the commitment did not
+    /// verify. The L1 head is fixed, so retrying would loop forever.
+    #[error(
+        "{max} fetched Espresso witnesses in a row do not verify, the last: {0}",
+        max = MAX_CONSECUTIVE_REJECTIONS
+    )]
+    RejectedRepeatedly(String),
     /// Transactions were requested without a coverage request for the same commitment.
     #[error("Espresso transactions requested for {0:?} without its coverage")]
     NoCoverage(EspressoDaCommitment),
@@ -46,7 +57,8 @@ impl<E: Display + Into<HokuleaErrorKind>> From<RecordingEspressoError<E>> for Ho
         match e {
             RecordingEspressoError::Fetch(e) => e.into(),
             RecordingEspressoError::Rejected(_) => HokuleaErrorKind::Temporary(e.to_string()),
-            RecordingEspressoError::NoCoverage(_) => HokuleaErrorKind::Critical(e.to_string()),
+            RecordingEspressoError::RejectedRepeatedly(_)
+            | RecordingEspressoError::NoCoverage(_) => HokuleaErrorKind::Critical(e.to_string()),
         }
     }
 }
@@ -65,6 +77,8 @@ pub struct RecordingEspressoInclusionProvider<F, V> {
     pub witnesses: Arc<Mutex<Vec<EspressoInclusionWitness>>>,
     /// The witness the last `coverage` call fetched.
     pending: Option<EspressoInclusionWitness>,
+    /// The commitment whose last witnesses failed verification, and how many in a row.
+    rejections: Option<(EspressoDaCommitment, u32)>,
     _verifier: PhantomData<fn() -> V>,
 }
 
@@ -75,6 +89,7 @@ impl<F, V> RecordingEspressoInclusionProvider<F, V> {
             fetcher,
             witnesses,
             pending: None,
+            rejections: None,
             _verifier: PhantomData,
         }
     }
@@ -112,9 +127,24 @@ where
         else {
             return Err(RecordingEspressoError::NoCoverage(*c));
         };
-        let txs = V::verify(&witness, c, coverage).map_err(RecordingEspressoError::Rejected)?;
-        self.witnesses.lock().unwrap().push(witness);
-        Ok(txs)
+        match V::verify(&witness, c, coverage) {
+            Ok(txs) => {
+                self.rejections = None;
+                self.witnesses.lock().unwrap().push(witness);
+                Ok(txs)
+            }
+            Err(reason) => {
+                let count = match self.rejections {
+                    Some((rejected, count)) if rejected == *c => count + 1,
+                    _ => 1,
+                };
+                self.rejections = Some((*c, count));
+                if count >= MAX_CONSECUTIVE_REJECTIONS {
+                    return Err(RecordingEspressoError::RejectedRepeatedly(reason));
+                }
+                Err(RecordingEspressoError::Rejected(reason))
+            }
+        }
     }
 }
 
@@ -231,5 +261,60 @@ mod tests {
             assert_eq!(guest.coverage(c).await.unwrap(), COVERAGE);
             assert_eq!(guest.transactions(c, &COVERING).await.unwrap(), txs);
         }
+    }
+
+    type Host = RecordingEspressoInclusionProvider<Fetcher, ProofVerifier>;
+
+    /// Fetches a witness for `c` and verifies it, returning the error kind on failure.
+    async fn derive(host: &mut Host, c: &EspressoDaCommitment) -> Result<(), HokuleaErrorKind> {
+        host.coverage(c).await.unwrap();
+        host.transactions(c, &COVERING)
+            .await
+            .map(drop)
+            .map_err(HokuleaErrorKind::from)
+    }
+
+    fn is_temporary(result: Result<(), HokuleaErrorKind>) -> bool {
+        matches!(result, Err(HokuleaErrorKind::Temporary(_)))
+    }
+
+    fn is_critical(result: Result<(), HokuleaErrorKind>) -> bool {
+        matches!(result, Err(HokuleaErrorKind::Critical(_)))
+    }
+
+    /// A commitment whose witnesses keep failing is retried up to the bound, then halts
+    /// derivation instead of retrying forever.
+    #[tokio::test]
+    async fn repeated_rejections_become_critical() {
+        let mut host = Host::new(Fetcher { bad: usize::MAX }, Default::default());
+        let c = commitment(10_200);
+        for _ in 1..MAX_CONSECUTIVE_REJECTIONS {
+            assert!(is_temporary(derive(&mut host, &c).await));
+        }
+        assert!(is_critical(derive(&mut host, &c).await));
+    }
+
+    /// The count is per commitment and restarts after a witness verifies.
+    #[tokio::test]
+    async fn rejection_count_resets() {
+        let mut host = Host::new(Fetcher { bad: usize::MAX }, Default::default());
+        let (first, second) = (commitment(10_200), commitment(10_201));
+        for _ in 1..MAX_CONSECUTIVE_REJECTIONS {
+            assert!(is_temporary(derive(&mut host, &first).await));
+        }
+        // Another commitment in between restarts the count of both.
+        assert!(is_temporary(derive(&mut host, &second).await));
+        for _ in 1..MAX_CONSECUTIVE_REJECTIONS {
+            assert!(is_temporary(derive(&mut host, &first).await));
+        }
+
+        // A verified witness restarts the count.
+        host.fetcher.bad = 0;
+        derive(&mut host, &first).await.unwrap();
+        host.fetcher.bad = usize::MAX;
+        for _ in 1..MAX_CONSECUTIVE_REJECTIONS {
+            assert!(is_temporary(derive(&mut host, &first).await));
+        }
+        assert!(is_critical(derive(&mut host, &first).await));
     }
 }
