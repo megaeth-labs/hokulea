@@ -9,6 +9,7 @@ kona-preimage.workspace = true
 kona-proof.workspace = true
 
 hokulea-eigenda.workspace = true
+hokulea-espresso-da = { workspace = true, features = ["serde"] }
 
 eigenda-cert.workspace = true
 rust-kzg-bn254-primitives.workspace = true

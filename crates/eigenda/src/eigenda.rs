@@ -1,12 +1,14 @@
 //! Contains the [EigenDAPreimageSource] and EigenDA blob derivation, which is a concrete
 //! implementation of the [DataAvailabilityProvider] trait for the EigenDA protocol.
+use crate::espresso::{EspressoDa, EspressoInclusionProvider, L1Evidence, NoEspresso};
 use crate::traits::EigenDAPreimageProvider;
 use crate::{eigenda_preimage::EigenDAPreimageSource, HokuleaErrorKind, ALTDA_DERIVATION_VERSION};
 use eigenda_cert::{AltDACommitment, CertifiedCommitment};
+use hokulea_espresso_da::{is_espresso_body, Verdict, GENERIC_COMMITMENT_TYPE};
 use kona_derive::PipelineErrorKind;
 
 use alloc::{boxed::Box, fmt::Debug, format};
-use alloy_primitives::Address;
+use alloy_primitives::{Address, Bytes};
 use async_trait::async_trait;
 use core::marker::PhantomData;
 use kona_derive::{
@@ -21,8 +23,11 @@ use tracing::{error, warn};
 /// data is fetched from eigenda or stays as it is if Eth calldata is desired. Those data
 /// are cached. When next() is called it just returns the next cached encoded payload.
 /// Otherwise, EOF is sent if iterator is empty
+///
+/// Espresso DA commitments (generic commitment, layer byte `0x45`) are resolved only when the
+/// source is built [with_espresso](Self::with_espresso); otherwise they halt derivation.
 #[derive(Debug, Clone)]
-pub struct EigenDADataSource<C, B, A, S = EthereumDataSource<C, B>>
+pub struct EigenDADataSource<C, B, A, S = EthereumDataSource<C, B>, P = NoEspresso>
 where
     C: ChainProvider + Send + Clone,
     B: BlobProvider + Send + Clone,
@@ -39,6 +44,13 @@ where
     /// with the number of the L1 block it was read from. The inbox item is already consumed, so
     /// the retry has to resolve this one, at that block.
     pub certified_commitment: Option<(CertifiedCommitment, u64)>,
+    /// Espresso commitment body (after the generic commitment type byte) whose evidence a
+    /// previous call failed to read with a temporary error, with the number of the L1 block
+    /// that included it. The inbox item is already consumed, so the retry resolves this one.
+    pub espresso_commitment: Option<(Bytes, u64)>,
+    /// Espresso DA configuration with the L1 chain provider its evidence is read from; `None`
+    /// when Espresso DA is off.
+    espresso: Option<(EspressoDa<P>, C)>,
     _l1_providers: PhantomData<(C, B)>,
 }
 
@@ -74,7 +86,86 @@ where
             eigenda_source,
             altda_commitment: None,
             certified_commitment: None,
+            espresso_commitment: None,
+            espresso: None,
             _l1_providers: PhantomData,
+        }
+    }
+
+    /// Turns Espresso DA on: commitments are resolved under `espresso.params`, with anchor and
+    /// coverage logs read from `l1`, which must be the chain provider derivation reads L1 from.
+    pub fn with_espresso<P>(
+        self,
+        l1: C,
+        espresso: EspressoDa<P>,
+    ) -> EigenDADataSource<C, B, A, S, P>
+    where
+        P: EspressoInclusionProvider + Send + Clone + Debug,
+    {
+        EigenDADataSource {
+            ethereum_source: self.ethereum_source,
+            eigenda_source: self.eigenda_source,
+            altda_commitment: self.altda_commitment,
+            certified_commitment: self.certified_commitment,
+            espresso_commitment: self.espresso_commitment,
+            espresso: Some((espresso, l1)),
+            _l1_providers: PhantomData,
+        }
+    }
+}
+
+impl<C, B, A, S, P> EigenDADataSource<C, B, A, S, P>
+where
+    C: ChainProvider + Send + Clone + Debug,
+    B: BlobProvider + Send + Clone + Debug,
+    A: EigenDAPreimageProvider + Send + Clone + Debug,
+    P: EspressoInclusionProvider + Send + Clone + Debug,
+{
+    /// Resolves an Espresso commitment body included in L1 block `l1_inclusion` under the
+    /// shared validity rules. `Ok(None)` means the commitment is invalid and discarded, as
+    /// op-node discards it on the alt-DA server's HTTP 418. Evidence errors never discard: a
+    /// temporary one keeps the commitment for the retry, any other one halts derivation.
+    async fn resolve_espresso(
+        &mut self,
+        body: Bytes,
+        l1_inclusion: u64,
+    ) -> PipelineResult<Option<InboxData>> {
+        let Some((EspressoDa { params, inclusion }, l1)) = self.espresso.as_mut() else {
+            error!("Hokulea halts at an Espresso DA commitment: Espresso DA is not configured");
+            return Err(PipelineError::Provider(
+                "Espresso DA commitment, but Espresso DA is not configured".into(),
+            )
+            .crit());
+        };
+        let mut evidence = L1Evidence {
+            l1,
+            inclusion,
+            light_client: params.light_client,
+        };
+        match hokulea_espresso_da::resolve(&body, l1_inclusion, params, &mut evidence).await {
+            Ok(Verdict::Frame(frame)) => Ok(Some(Bytes::from(frame).into())),
+            Ok(Verdict::Skip(invalid)) => {
+                warn!(
+                    "Hokulea derivation discards an invalid Espresso DA commitment: {:?}",
+                    invalid
+                );
+                Ok(None)
+            }
+            Err(HokuleaErrorKind::Temporary(e)) => {
+                warn!(
+                    "Hokulea Espresso derivation retries after a temporary error: {}",
+                    e
+                );
+                self.espresso_commitment = Some((body, l1_inclusion));
+                Err(PipelineError::Provider(e).temp())
+            }
+            Err(HokuleaErrorKind::Discard(e)) | Err(HokuleaErrorKind::Critical(e)) => {
+                error!(
+                    "Hokulea Espresso derivation cannot resolve a commitment: {}",
+                    e
+                );
+                Err(PipelineError::Provider(e).crit())
+            }
         }
     }
 
@@ -120,12 +211,13 @@ where
 }
 
 #[async_trait]
-impl<C, B, A, S> DataAvailabilityProvider for EigenDADataSource<C, B, A, S>
+impl<C, B, A, S, P> DataAvailabilityProvider for EigenDADataSource<C, B, A, S, P>
 where
     C: ChainProvider + Send + Sync + Clone + Debug,
     B: BlobProvider + Send + Sync + Clone + Debug,
     A: EigenDAPreimageProvider + Send + Sync + Clone + Debug,
     S: DataAvailabilityProvider<Item = InboxData> + Send + Sync + Debug,
+    P: EspressoInclusionProvider + Send + Sync + Clone + Debug,
 {
     type Item = InboxData;
 
@@ -137,6 +229,12 @@ where
         debug!("Data Available Source next {} {}", block_ref, batcher_addr);
         if let Some((commitment, l1_inclusion_bn)) = self.certified_commitment.take() {
             return self.resolve_certified(commitment, l1_inclusion_bn).await;
+        }
+        if let Some((body, l1_inclusion_bn)) = self.espresso_commitment.take() {
+            return match self.resolve_espresso(body, l1_inclusion_bn).await? {
+                Some(frame) => Ok(frame),
+                None => self.next(block_ref, batcher_addr).await,
+            };
         }
 
         // if there is no data, fetch one from ethereum source.
@@ -188,6 +286,19 @@ where
             // it is not intended for altDA
             if local_data[0] != ALTDA_DERIVATION_VERSION {
                 return Ok(local_data.into());
+            }
+
+            // An Espresso DA commitment: the generic commitment type, then layer byte 0x45.
+            if local_data.get(1) == Some(&GENERIC_COMMITMENT_TYPE)
+                && is_espresso_body(&local_data[2..])
+            {
+                return match self
+                    .resolve_espresso(local_data.slice(2..), block_ref.number)
+                    .await?
+                {
+                    Some(frame) => Ok(frame),
+                    None => self.next(block_ref, batcher_addr).await,
+                };
             }
 
             match self.eigenda_source.parse(&local_data) {
@@ -254,8 +365,12 @@ where
     }
 
     fn clear(&mut self) {
+        // Clearing abandons the rest of the block's inbox data, and a pending Espresso
+        // commitment with it, exactly like a pending EigenDA commitment. Kona clears only at
+        // the block's end, which next() never reaches while a commitment is pending.
         self.altda_commitment = None;
         self.certified_commitment = None;
+        self.espresso_commitment = None;
         self.ethereum_source.clear();
     }
 
@@ -264,6 +379,11 @@ where
         // longer serves under the recovered phase. Only certified items set it, so the legacy
         // path keeps its behaviour.
         self.certified_commitment = None;
+        // A pending Espresso commitment is dropped for the same reason, as op-node drops its
+        // pending commitment on reset: kona's L1 retrieval restarts at the reset's base and
+        // reads every L1 block from there again, in every phase, so the commitment's block is
+        // read again if it is at or after the base. Retrying it would derive its frame twice.
+        self.espresso_commitment = None;
         self.ethereum_source.seed_activation_phase(phase)
     }
 
@@ -276,19 +396,26 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::test_utils::{self, TestEigenDAPreimageProvider};
+    use crate::test_utils::{self, TestEigenDAPreimageProvider, TestEspressoInclusion};
 
     use super::*;
     use crate::eigenda_data::EncodedPayload;
+    use crate::espresso::EspressoDa;
     use crate::test_utils::TestHokuleaProviderError;
+    use alloc::string::String;
     use alloc::string::ToString;
     use alloc::vec::Vec;
     use alloc::{collections::VecDeque, vec};
     use alloy_consensus::TxEnvelope;
+    use alloy_consensus::{Eip658Value, Receipt};
     use alloy_primitives::{Bytes, B256, U256};
+    use alloy_primitives::{Log, LogData};
     use alloy_rlp::Decodable;
     use eigenda_cert::certified::test_utils::certified_calldata;
     use eigenda_cert::{AltDACommitment, G1Point};
+    use hokulea_espresso_da::{
+        Anchor, EspressoDaCommitment, Invalid, NewState, Params, BODY_LEN, NEW_STATE_TOPIC,
+    };
     use kona_derive::test_utils::{TestBlobProvider, TestChainProvider};
     use kona_derive::{BlobData, BlobSource, CalldataSource, InboxEntry};
     use kona_genesis::{BlockCertificationConfig, HardForkConfig};
@@ -1544,5 +1671,598 @@ mod tests {
             source.check_hardfork_activation(&cfg),
             Err(PipelineError::Eof.crit())
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Espresso DA
+    // ---------------------------------------------------------------------------------------
+
+    type EspressoSource = EigenDADataSource<
+        TestChainProvider,
+        TestBlobProvider,
+        TestEigenDAPreimageProvider,
+        ScriptedInbox,
+        TestEspressoInclusion,
+    >;
+
+    const ESPRESSO_PARAMS: Params = Params {
+        light_client: Address::repeat_byte(0x11),
+        max_lead: 1_000,
+        max_anchor_age: 100,
+        first_block: 5_000,
+    };
+    const ANCHOR_BLOCK: u64 = BLOCK_INFO.number - 10;
+    const COVERAGE_BLOCK: u64 = BLOCK_INFO.number - 5;
+    /// The anchored state, block-level log 3 of [ANCHOR_BLOCK], in its second receipt.
+    const ANCHORED: NewState = NewState {
+        view: 9,
+        block_height: 10_000,
+        block_comm_root: U256::from_limbs([42, 0, 0, 0]),
+    };
+    /// A state no rule accepts as an anchor for [ESPRESSO], placed where a per-receipt index
+    /// would find it.
+    const STALE: NewState = NewState {
+        view: 1,
+        block_height: 1,
+        block_comm_root: U256::from_limbs([1, 0, 0, 0]),
+    };
+    /// The covering state, block-level log 1 of [COVERAGE_BLOCK], in its third receipt.
+    const COVERING: NewState = NewState {
+        view: 12,
+        block_height: 10_500,
+        block_comm_root: U256::from_limbs([43, 0, 0, 0]),
+    };
+    const COVERAGE: Anchor = Anchor {
+        l1_block: COVERAGE_BLOCK,
+        log_index: 1,
+    };
+    const ESPRESSO: EspressoDaCommitment = EspressoDaCommitment {
+        espresso_block: 10_200,
+        namespace: 33_139,
+        position: 1,
+        anchor: Anchor {
+            l1_block: ANCHOR_BLOCK,
+            log_index: 3,
+        },
+    };
+    const NOT_ALTDA: &[u8] = &[0x00, 0xaa];
+
+    fn namespace_txs() -> Vec<Vec<u8>> {
+        vec![vec![0xa0], b"espresso frame".to_vec(), vec![0xc0]]
+    }
+
+    fn new_state_log(state: &NewState) -> Log {
+        Log {
+            address: ESPRESSO_PARAMS.light_client,
+            data: LogData::new_unchecked(
+                vec![
+                    NEW_STATE_TOPIC,
+                    B256::left_padding_from(&state.view.to_be_bytes()),
+                    B256::left_padding_from(&state.block_height.to_be_bytes()),
+                ],
+                Bytes::from(state.block_comm_root.to_be_bytes::<32>().to_vec()),
+            ),
+        }
+    }
+
+    fn foreign_log() -> Log {
+        Log {
+            address: Address::repeat_byte(0x22),
+            data: LogData::new_unchecked(vec![], Bytes::new()),
+        }
+    }
+
+    fn receipt(logs: Vec<Log>) -> Receipt {
+        Receipt {
+            status: Eip658Value::Eip658(true),
+            cumulative_gas_used: 0,
+            logs,
+        }
+    }
+
+    fn l1_block(number: u64, hash: u8) -> BlockInfo {
+        BlockInfo {
+            hash: B256::repeat_byte(hash),
+            number,
+            parent_hash: B256::ZERO,
+            timestamp: 0,
+        }
+    }
+
+    /// What [espresso_l1] leaves out.
+    #[derive(Clone, Copy, Debug)]
+    enum L1Gap {
+        None,
+        AnchorBlock,
+        AnchorReceipts,
+        CoverageBlock,
+        CoverageReceipts,
+    }
+
+    /// The L1 the anchor and coverage logs are read from. Logs are indexed block-wide: the
+    /// anchor is the second log of the second receipt, the coverage the first log of the third.
+    fn espresso_l1(gap: L1Gap) -> TestChainProvider {
+        let anchor_block = l1_block(ANCHOR_BLOCK, 0xa1);
+        let coverage_block = l1_block(COVERAGE_BLOCK, 0xc1);
+        let mut l1 = TestChainProvider::default();
+        if !matches!(gap, L1Gap::AnchorBlock) {
+            l1.insert_block(ANCHOR_BLOCK, anchor_block);
+        }
+        if !matches!(gap, L1Gap::AnchorReceipts) {
+            l1.insert_receipts(
+                anchor_block.hash,
+                vec![
+                    receipt(vec![foreign_log(), foreign_log()]),
+                    receipt(vec![foreign_log(), new_state_log(&ANCHORED)]),
+                    receipt(vec![
+                        foreign_log(),
+                        foreign_log(),
+                        foreign_log(),
+                        new_state_log(&STALE),
+                    ]),
+                ],
+            );
+        }
+        if !matches!(gap, L1Gap::CoverageBlock) {
+            l1.insert_block(COVERAGE_BLOCK, coverage_block);
+        }
+        if !matches!(gap, L1Gap::CoverageReceipts) {
+            l1.insert_receipts(
+                coverage_block.hash,
+                vec![
+                    receipt(vec![foreign_log()]),
+                    receipt(vec![]),
+                    receipt(vec![new_state_log(&COVERING), new_state_log(&ANCHORED)]),
+                ],
+            );
+        }
+        l1
+    }
+
+    fn espresso_source(items: Vec<InboxData>) -> EspressoSource {
+        scripted_source(items).with_espresso(
+            espresso_l1(L1Gap::None),
+            EspressoDa {
+                params: ESPRESSO_PARAMS,
+                inclusion: TestEspressoInclusion::new(COVERAGE, namespace_txs()),
+            },
+        )
+    }
+
+    fn espresso_calldata(c: &EspressoDaCommitment) -> Bytes {
+        let mut calldata = vec![ALTDA_DERIVATION_VERSION];
+        calldata.extend_from_slice(&c.generic());
+        calldata.into()
+    }
+
+    fn inclusion(source: &mut EspressoSource) -> &mut TestEspressoInclusion {
+        &mut source.espresso.as_mut().unwrap().0.inclusion
+    }
+
+    fn espresso_frame() -> InboxData {
+        legacy(Bytes::from(namespace_txs()[1].clone()))
+    }
+
+    #[tokio::test]
+    async fn espresso_commitment_derives_its_frame() {
+        let mut source = espresso_source(vec![
+            legacy(espresso_calldata(&ESPRESSO)),
+            legacy(Bytes::from_static(NOT_ALTDA)),
+        ]);
+
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Ok(espresso_frame())
+        );
+        // The integrator proves against the covering state read from L1, at the block-level
+        // log index it named.
+        assert_eq!(inclusion(&mut source).coverage_requests, vec![ESPRESSO]);
+        assert_eq!(
+            inclusion(&mut source).txs_requests,
+            vec![(ESPRESSO, COVERING)]
+        );
+        assert!(source.espresso_commitment.is_none());
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Ok(legacy(Bytes::from_static(NOT_ALTDA)))
+        );
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Err(PipelineError::Eof.temp())
+        );
+    }
+
+    /// A commitment that fails each rule, built per [Invalid] variant so a new variant does not
+    /// compile without a case.
+    fn invalid_body(invalid: Invalid) -> Bytes {
+        let c = match invalid {
+            Invalid::Malformed => {
+                let mut body = ESPRESSO.encode().to_vec();
+                body[1] = 0x02;
+                let mut calldata = vec![ALTDA_DERIVATION_VERSION, GENERIC_COMMITMENT_TYPE];
+                calldata.extend_from_slice(&body);
+                return calldata.into();
+            }
+            Invalid::AnchorAfterInclusion => EspressoDaCommitment {
+                anchor: Anchor {
+                    l1_block: BLOCK_INFO.number + 1,
+                    ..ESPRESSO.anchor
+                },
+                ..ESPRESSO
+            },
+            Invalid::AnchorTooOld => EspressoDaCommitment {
+                anchor: Anchor {
+                    l1_block: BLOCK_INFO.number - ESPRESSO_PARAMS.max_anchor_age - 1,
+                    ..ESPRESSO.anchor
+                },
+                ..ESPRESSO
+            },
+            Invalid::BlockBeforeActivation => EspressoDaCommitment {
+                espresso_block: ESPRESSO_PARAMS.first_block - 1,
+                ..ESPRESSO
+            },
+            // A foreign log of the anchor block.
+            Invalid::AnchorNotNewState => EspressoDaCommitment {
+                anchor: Anchor {
+                    log_index: 0,
+                    ..ESPRESSO.anchor
+                },
+                ..ESPRESSO
+            },
+            Invalid::BlockTooFarAhead => EspressoDaCommitment {
+                espresso_block: ANCHORED.block_height + ESPRESSO_PARAMS.max_lead + 1,
+                ..ESPRESSO
+            },
+            Invalid::NoSuchTransaction => EspressoDaCommitment {
+                position: 3,
+                ..ESPRESSO
+            },
+        };
+        espresso_calldata(&c)
+    }
+
+    #[tokio::test]
+    async fn invalid_espresso_commitments_are_discarded() {
+        let anchor_past_the_block = EspressoDaCommitment {
+            anchor: Anchor {
+                log_index: 9,
+                ..ESPRESSO.anchor
+            },
+            ..ESPRESSO
+        };
+        let mut cases: Vec<(String, Bytes)> = [
+            Invalid::Malformed,
+            Invalid::AnchorAfterInclusion,
+            Invalid::AnchorTooOld,
+            Invalid::BlockBeforeActivation,
+            Invalid::AnchorNotNewState,
+            Invalid::BlockTooFarAhead,
+            Invalid::NoSuchTransaction,
+        ]
+        .into_iter()
+        .map(|invalid| (format!("{invalid:?}"), invalid_body(invalid)))
+        .collect();
+        cases.push((
+            "anchor index past the block's logs".to_string(),
+            espresso_calldata(&anchor_past_the_block),
+        ));
+        cases.push((
+            "truncated body".to_string(),
+            espresso_calldata(&ESPRESSO).slice(..BODY_LEN + 1),
+        ));
+
+        for (name, calldata) in cases {
+            let mut source = espresso_source(vec![
+                legacy(calldata),
+                legacy(Bytes::from_static(NOT_ALTDA)),
+            ]);
+            // Discarded: derivation continues with the next inbox item.
+            assert_eq!(
+                source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+                Ok(legacy(Bytes::from_static(NOT_ALTDA))),
+                "{name}"
+            );
+            assert!(source.espresso_commitment.is_none(), "{name}");
+        }
+    }
+
+    /// Where a temporary evidence error comes from.
+    #[derive(Clone, Copy, Debug)]
+    enum TemporaryFault {
+        L1(L1Gap),
+        Coverage,
+        Transactions,
+    }
+
+    #[tokio::test]
+    async fn espresso_temporary_errors_retry_the_same_commitment() {
+        let faults = [
+            TemporaryFault::L1(L1Gap::AnchorBlock),
+            TemporaryFault::L1(L1Gap::AnchorReceipts),
+            TemporaryFault::Coverage,
+            TemporaryFault::L1(L1Gap::CoverageBlock),
+            TemporaryFault::L1(L1Gap::CoverageReceipts),
+            TemporaryFault::Transactions,
+        ];
+        for fault in faults {
+            let mut source = espresso_source(vec![
+                legacy(espresso_calldata(&ESPRESSO)),
+                legacy(Bytes::from_static(NOT_ALTDA)),
+            ]);
+            match fault {
+                TemporaryFault::L1(gap) => source.espresso.as_mut().unwrap().1 = espresso_l1(gap),
+                TemporaryFault::Coverage => inclusion(&mut source)
+                    .coverage_faults
+                    .push_back(TestHokuleaProviderError::Preimage),
+                TemporaryFault::Transactions => inclusion(&mut source)
+                    .txs_faults
+                    .push_back(TestHokuleaProviderError::Preimage),
+            }
+
+            let result = source.next(&BLOCK_INFO, BATCHER_ADDRESS).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PipelineErrorKind::Temporary(PipelineError::Provider(_)))
+                ),
+                "{fault:?}: {result:?}"
+            );
+            assert_eq!(
+                source.espresso_commitment,
+                Some((espresso_calldata(&ESPRESSO).slice(2..), BLOCK_INFO.number)),
+                "{fault:?}"
+            );
+
+            // The retry resolves the same commitment at its inclusion block, whatever block the
+            // retrying call names, before reading another inbox item.
+            source.espresso.as_mut().unwrap().1 = espresso_l1(L1Gap::None);
+            let later_block = BlockInfo {
+                number: BLOCK_INFO.number + ESPRESSO_PARAMS.max_anchor_age,
+                ..BLOCK_INFO
+            };
+            assert_eq!(
+                source.next(&later_block, BATCHER_ADDRESS).await,
+                Ok(espresso_frame()),
+                "{fault:?}"
+            );
+            assert!(source.espresso_commitment.is_none(), "{fault:?}");
+            assert_eq!(
+                source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+                Ok(legacy(Bytes::from_static(NOT_ALTDA))),
+                "{fault:?}"
+            );
+        }
+    }
+
+    /// Evidence that is not temporary halts derivation, whatever it claims: a provider never
+    /// decides a skip.
+    #[tokio::test]
+    async fn espresso_evidence_failures_halt() {
+        let coverage_at = |l1_block, log_index| Anchor {
+            l1_block,
+            log_index,
+        };
+        let cases: Vec<(
+            &str,
+            Anchor,
+            Option<TestHokuleaProviderError>,
+            Option<TestHokuleaProviderError>,
+        )> = vec![
+            (
+                "coverage log is foreign",
+                coverage_at(COVERAGE_BLOCK, 0),
+                None,
+                None,
+            ),
+            (
+                "coverage index past the block's logs",
+                coverage_at(COVERAGE_BLOCK, 9),
+                None,
+                None,
+            ),
+            (
+                "coverage height below the block",
+                coverage_at(COVERAGE_BLOCK, 2),
+                None,
+                None,
+            ),
+            (
+                "coverage height below the block, anchor log",
+                ESPRESSO.anchor,
+                None,
+                None,
+            ),
+            (
+                "coverage critical",
+                COVERAGE,
+                Some(TestHokuleaProviderError::Critical),
+                None,
+            ),
+            (
+                "coverage claims a discard",
+                COVERAGE,
+                Some(TestHokuleaProviderError::Discard),
+                None,
+            ),
+            (
+                "transactions critical",
+                COVERAGE,
+                None,
+                Some(TestHokuleaProviderError::Critical),
+            ),
+            (
+                "transactions claim a discard",
+                COVERAGE,
+                None,
+                Some(TestHokuleaProviderError::Discard),
+            ),
+        ];
+        for (name, coverage, coverage_fault, txs_fault) in cases {
+            let mut source = espresso_source(vec![
+                legacy(espresso_calldata(&ESPRESSO)),
+                legacy(Bytes::from_static(NOT_ALTDA)),
+            ]);
+            let provider = inclusion(&mut source);
+            provider.coverage = coverage;
+            provider.coverage_faults.extend(coverage_fault);
+            provider.txs_faults.extend(txs_fault);
+
+            let result = source.next(&BLOCK_INFO, BATCHER_ADDRESS).await;
+            assert!(
+                matches!(
+                    result,
+                    Err(PipelineErrorKind::Critical(PipelineError::Provider(_)))
+                ),
+                "{name}: {result:?}"
+            );
+            assert!(source.espresso_commitment.is_none(), "{name}");
+        }
+    }
+
+    /// A coverage height equal to the committed block does not cover it: the block Merkle tree
+    /// at height h holds blocks below h.
+    #[tokio::test]
+    async fn espresso_coverage_at_the_block_height_halts() {
+        let c = EspressoDaCommitment {
+            espresso_block: COVERING.block_height,
+            ..ESPRESSO
+        };
+        let mut source = espresso_source(vec![legacy(espresso_calldata(&c))]);
+        let result = source.next(&BLOCK_INFO, BATCHER_ADDRESS).await;
+        assert!(
+            matches!(result, Err(PipelineErrorKind::Critical(_))),
+            "{result:?}"
+        );
+        assert!(inclusion(&mut source).txs_requests.is_empty());
+    }
+
+    /// Without Espresso DA configured, an Espresso commitment halts derivation instead of being
+    /// skipped or read as EigenDA.
+    #[tokio::test]
+    async fn espresso_commitment_halts_when_espresso_is_off() {
+        let mut source = scripted_source(vec![
+            legacy(espresso_calldata(&ESPRESSO)),
+            legacy(Bytes::from_static(NOT_ALTDA)),
+        ]);
+        let result = source.next(&BLOCK_INFO, BATCHER_ADDRESS).await;
+        assert!(
+            matches!(
+                result,
+                Err(PipelineErrorKind::Critical(PipelineError::Provider(_)))
+            ),
+            "{result:?}"
+        );
+        assert!(source.espresso_commitment.is_none());
+        assert!(source.altda_commitment.is_none());
+    }
+
+    /// EigenDA, Espresso and plain calldata items of one inbox derive in inbox order.
+    #[tokio::test]
+    async fn mixed_inbox_derives_in_order() {
+        let (_, altda_commitments, encoded_payloads) =
+            valid_eip1559_txs_with_altda_commitment_encoded_payload(1);
+        let mut eigenda_calldata = vec![ALTDA_DERIVATION_VERSION];
+        eigenda_calldata
+            .extend_from_slice(&alloy_primitives::hex::decode(ALTDA_COMMITMENT_BYTES_1).unwrap());
+
+        let mut source = espresso_source(vec![
+            legacy(eigenda_calldata.into()),
+            legacy(espresso_calldata(&ESPRESSO)),
+            legacy(Bytes::from_static(NOT_ALTDA)),
+        ]);
+        source
+            .eigenda_source
+            .eigenda_fetcher
+            .insert_validity(&altda_commitments[0], Ok(true));
+        source
+            .eigenda_source
+            .eigenda_fetcher
+            .insert_encoded_payload(&altda_commitments[0], Ok(encoded_payloads[0].clone()));
+
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Ok(InboxData::from(encoded_payloads[0].decode().unwrap()))
+        );
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Ok(espresso_frame())
+        );
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Ok(legacy(Bytes::from_static(NOT_ALTDA)))
+        );
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Err(PipelineError::Eof.temp())
+        );
+    }
+
+    /// A reset drops a pending Espresso commitment: kona reads the inbox again from the reset's
+    /// base, so replaying the commitment's block derives its frame exactly once.
+    #[tokio::test]
+    async fn reset_drops_a_pending_espresso_commitment_and_the_replay_derives_it_once() {
+        let block = vec![
+            legacy(espresso_calldata(&ESPRESSO)),
+            legacy(Bytes::from_static(NOT_ALTDA)),
+        ];
+        // What kona serves after the reset. A source following block certification is cleared
+        // by the seed, so the base is read afresh; one that does not is left open, so it first
+        // serves the rest of the interrupted block, then reads the base afresh.
+        let replays = [
+            ("certification followed", block.clone()),
+            (
+                "certification not followed",
+                [&block[1..], &block[..]].concat(),
+            ),
+        ];
+        for (case, replay) in replays {
+            let mut source = espresso_source(block.clone());
+            inclusion(&mut source)
+                .txs_faults
+                .push_back(TestHokuleaProviderError::Preimage);
+            assert!(
+                source.next(&BLOCK_INFO, BATCHER_ADDRESS).await.is_err(),
+                "{case}"
+            );
+            assert!(source.espresso_commitment.is_some(), "{case}");
+
+            source
+                .seed_activation_phase(ActivationPhase::Unscheduled)
+                .unwrap();
+            assert!(source.espresso_commitment.is_none(), "{case}");
+            assert_eq!(
+                source.ethereum_source.seeded_phase,
+                Some(ActivationPhase::Unscheduled),
+                "{case}"
+            );
+
+            source.ethereum_source.items = replay.into();
+            let mut derived = Vec::new();
+            loop {
+                match source.next(&BLOCK_INFO, BATCHER_ADDRESS).await {
+                    Ok(item) => derived.push(item),
+                    Err(e) => {
+                        assert_eq!(e, PipelineError::Eof.temp(), "{case}");
+                        break;
+                    }
+                }
+            }
+            let frames = derived
+                .iter()
+                .filter(|item| **item == espresso_frame())
+                .count();
+            assert_eq!(frames, 1, "{case}: {derived:?}");
+        }
+    }
+
+    /// Clearing abandons the block's remaining inbox data, a pending Espresso commitment with it.
+    #[test]
+    fn clear_drops_a_pending_espresso_commitment_with_the_inbox() {
+        let mut source = espresso_source(vec![legacy(Bytes::from_static(NOT_ALTDA))]);
+        source.espresso_commitment =
+            Some((espresso_calldata(&ESPRESSO).slice(2..), BLOCK_INFO.number));
+        source.clear();
+        assert!(source.espresso_commitment.is_none());
+        assert!(source.ethereum_source.items.is_empty());
     }
 }

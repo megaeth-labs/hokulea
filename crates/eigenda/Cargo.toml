@@ -6,6 +6,7 @@ edition = "2021"
 [dependencies]
 kona-derive.workspace = true
 eigenda-cert.workspace = true
+hokulea-espresso-da.workspace = true
 alloy-primitives = { workspace = true}
 async-trait.workspace = true
 kona-genesis.workspace = true
