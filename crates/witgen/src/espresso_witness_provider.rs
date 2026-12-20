@@ -26,8 +26,9 @@ pub trait EspressoWitnessFetcher {
     ) -> Result<EspressoInclusionWitness, Self::Error>;
 }
 
-/// How many witnesses in a row may fail verification for one commitment before
-/// [RecordingEspressoInclusionProvider] gives up on it.
+/// The default for how many witnesses in a row may fail verification for one commitment
+/// before [RecordingEspressoInclusionProvider] gives up on it; see
+/// [with_max_rejections](RecordingEspressoInclusionProvider::with_max_rejections).
 pub const MAX_CONSECUTIVE_REJECTIONS: u32 = 3;
 
 /// Why [RecordingEspressoInclusionProvider] cannot serve evidence.
@@ -40,13 +41,15 @@ pub enum RecordingEspressoError<E> {
     /// retried, as the alt-DA server retries it, until [RejectedRepeatedly](Self::RejectedRepeatedly).
     #[error("fetched Espresso witness does not verify: {0}")]
     Rejected(String),
-    /// The last [MAX_CONSECUTIVE_REJECTIONS] witnesses fetched for the commitment did not
-    /// verify. The L1 head is fixed, so retrying would loop forever.
-    #[error(
-        "{max} fetched Espresso witnesses in a row do not verify, the last: {0}",
-        max = MAX_CONSECUTIVE_REJECTIONS
-    )]
-    RejectedRepeatedly(String),
+    /// The last `count` witnesses fetched for the commitment did not verify. The L1 head is
+    /// fixed, so retrying would loop forever.
+    #[error("{count} fetched Espresso witnesses in a row do not verify, the last: {reason}")]
+    RejectedRepeatedly {
+        /// How many witnesses in a row failed.
+        count: u32,
+        /// Why the last one failed.
+        reason: String,
+    },
     /// Transactions were requested without a coverage request for the same commitment.
     #[error("Espresso transactions requested for {0:?} without its coverage")]
     NoCoverage(EspressoDaCommitment),
@@ -57,7 +60,7 @@ impl<E: Display + Into<HokuleaErrorKind>> From<RecordingEspressoError<E>> for Ho
         match e {
             RecordingEspressoError::Fetch(e) => e.into(),
             RecordingEspressoError::Rejected(_) => HokuleaErrorKind::Temporary(e.to_string()),
-            RecordingEspressoError::RejectedRepeatedly(_)
+            RecordingEspressoError::RejectedRepeatedly { .. }
             | RecordingEspressoError::NoCoverage(_) => HokuleaErrorKind::Critical(e.to_string()),
         }
     }
@@ -79,6 +82,8 @@ pub struct RecordingEspressoInclusionProvider<F, V> {
     pending: Option<EspressoInclusionWitness>,
     /// The commitment whose last witnesses failed verification, and how many in a row.
     rejections: Option<(EspressoDaCommitment, u32)>,
+    /// How many witnesses in a row may fail verification before the commitment is critical.
+    max_rejections: u32,
     _verifier: PhantomData<fn() -> V>,
 }
 
@@ -90,8 +95,16 @@ impl<F, V> RecordingEspressoInclusionProvider<F, V> {
             witnesses,
             pending: None,
             rejections: None,
+            max_rejections: MAX_CONSECUTIVE_REJECTIONS,
             _verifier: PhantomData,
         }
+    }
+
+    /// Gives up on a commitment after `max` witnesses in a row fail verification instead of
+    /// [MAX_CONSECUTIVE_REJECTIONS]. `0` is treated as `1`.
+    pub fn with_max_rejections(mut self, max: u32) -> Self {
+        self.max_rejections = max.max(1);
+        self
     }
 }
 
@@ -139,8 +152,8 @@ where
                     _ => 1,
                 };
                 self.rejections = Some((*c, count));
-                if count >= MAX_CONSECUTIVE_REJECTIONS {
-                    return Err(RecordingEspressoError::RejectedRepeatedly(reason));
+                if count >= self.max_rejections {
+                    return Err(RecordingEspressoError::RejectedRepeatedly { count, reason });
                 }
                 Err(RecordingEspressoError::Rejected(reason))
             }
@@ -291,6 +304,22 @@ mod tests {
         for _ in 1..MAX_CONSECUTIVE_REJECTIONS {
             assert!(is_temporary(derive(&mut host, &c).await));
         }
+        assert!(is_critical(derive(&mut host, &c).await));
+    }
+
+    /// The bound is configurable; `0` behaves as `1`.
+    #[tokio::test]
+    async fn rejection_bound_is_configurable() {
+        let c = commitment(10_200);
+        let mut host =
+            Host::new(Fetcher { bad: usize::MAX }, Default::default()).with_max_rejections(5);
+        for _ in 1..5 {
+            assert!(is_temporary(derive(&mut host, &c).await));
+        }
+        assert!(is_critical(derive(&mut host, &c).await));
+
+        let mut host =
+            Host::new(Fetcher { bad: usize::MAX }, Default::default()).with_max_rejections(0);
         assert!(is_critical(derive(&mut host, &c).await));
     }
 
