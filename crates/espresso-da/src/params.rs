@@ -22,33 +22,37 @@ pub struct Params {
 impl Params {
     /// Espresso mainnet.
     ///
-    /// - `max_lead` (K): the worst light-client staleness measured on mainnet was
-    ///   8.06 h at 2.33 Espresso blocks/s, about 67_600 blocks; 150_000 leaves more
-    ///   than 2x headroom.
-    /// - `max_anchor_age` (W): 7_200 L1 blocks, 24 h at 12 s slots. A writer anchors to
-    ///   the newest `NewState` at L1 finality and refuses one older than `W / 2`; the
-    ///   longest gap between mainnet light-client updates measured was 2_395 L1 blocks
-    ///   (7.99 h), so `W / 2` covers that gap plus finality lag and leaves the other half
-    ///   for the batcher to land the commitment.
+    /// Both bounds are set loose: they only have to reject what an honest writer never
+    /// produces, and a too-tight bound turns a light-client delay into a stalled batcher.
+    ///
+    /// - `max_lead` (K): the largest honest lead measured over 180 days was 73_260
+    ///   Espresso blocks (one 8 h light-client cycle at up to 2.4 blocks/s); 300_000 is
+    ///   about 4x that, or about 35 h of light-client stall at today's rate. It is also
+    ///   how long a compromised batcher key can stall derivation.
+    /// - `max_anchor_age` (W): 50_400 L1 blocks, 7 days at 12 s slots. A writer anchors
+    ///   to the newest `NewState` it trusts as final and refuses one older than its own,
+    ///   tighter, configured bound; the longest gap between mainnet light-client updates
+    ///   measured was 2_395 L1 blocks (7.99 h). W bounds how far back the proof walks L1.
     /// - `first_block`: the first header committed with AvidmGf2 (VID V2).
     pub const MAINNET: Self = Self {
         light_client: address!("95Ca91Cea73239b15E5D2e5A74d02d6b5E0ae458"),
-        max_lead: 150_000,
-        max_anchor_age: 7_200,
+        max_lead: 300_000,
+        max_anchor_age: 50_400,
         first_block: 22_949_746,
     };
 
     /// Espresso Decaf testnet.
     ///
-    /// - `max_lead` (K): light-client staleness measured on Decaf was about 1 h at
-    ///   1.90 Espresso blocks/s, about 6_840 blocks; 20_000 leaves about 3x headroom.
-    /// - `max_anchor_age` (W): 7_200 L1 blocks, 24 h at 12 s slots, as on mainnet; Decaf's
-    ///   light client updates at least hourly.
+    /// - `max_lead` (K): the largest honest lead measured over 180 days outside one 24 h
+    ///   testnet light-client outage was 10_335 Espresso blocks (hourly cycles at up to
+    ///   2.1 blocks/s); 40_000 is about 4x that. Riding out that outage (102_115) would
+    ///   need a larger K; honest PUTs answer 503 while the light client is that far behind.
+    /// - `max_anchor_age` (W): 50_400 L1 blocks, 7 days at 12 s slots, as on mainnet.
     /// - `first_block`: the first header committed with AvidmGf2 (VID V2).
     pub const DECAF: Self = Self {
         light_client: address!("303872BB82a191771321d4828888920100d0b3e4"),
-        max_lead: 20_000,
-        max_anchor_age: 7_200,
+        max_lead: 40_000,
+        max_anchor_age: 50_400,
         first_block: 12_424_082,
     };
 }
