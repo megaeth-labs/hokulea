@@ -22,8 +22,8 @@ use kona_derive::EthereumDataSource;
 
 // The core client takes both beacon and eigenda struct, this is
 pub async fn run_fp_client<
-    O: CommsClient + FlushableCache + Send + Sync + Debug,
-    B: BlobProvider + Send + Sync + Debug + Clone,
+    O: CommsClient + FlushableCache + Send + Sync + Debug + 'static,
+    B: BlobProvider + Send + Sync + Debug + Clone + 'static,
     E: EigenDAPreimageProvider + Send + Sync + Debug + Clone,
 >(
     oracle: Arc<O>,
@@ -94,7 +94,8 @@ where
     .await?;
     l2_provider.set_cursor(cursor.clone());
 
-    let dap = EthereumDataSource::new_from_parts(l1_provider.clone(), beacon, &rollup_config);
+    let dap =
+        EthereumDataSource::new_from_parts(l1_provider.clone(), beacon.clone(), &rollup_config);
     let eigenda_preimage_source = EigenDAPreimageSource::new(eigenda);
     let dap = EigenDADataSource::new(dap, eigenda_preimage_source);
 
@@ -106,6 +107,8 @@ where
         cursor.clone(),
         oracle.clone(),
         dap,
+        beacon,
+        boot.l1_head,
         l1_provider.clone(),
         l2_provider.clone(),
     )

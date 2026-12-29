@@ -139,8 +139,8 @@ pub async fn run_witgen_and_zk_verification<P, H>(
     canoe_address_fetcher: impl CanoeVerifierAddressFetcher,
 ) -> anyhow::Result<()>
 where
-    P: PreimageOracleClient + Send + Sync + Debug + Clone,
-    H: HintWriterClient + Send + Sync + Debug + Clone,
+    P: PreimageOracleClient + Send + Sync + Debug + Clone + 'static,
+    H: HintWriterClient + Send + Sync + Debug + Clone + 'static,
 {
     const ORACLE_LRU_SIZE: usize = 1024;
 
