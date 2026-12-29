@@ -139,8 +139,8 @@ pub async fn run_witgen_and_zk_verification<P, H>(
     canoe_address_fetcher: impl CanoeVerifierAddressFetcher,
 ) -> anyhow::Result<()>
 where
-    P: PreimageOracleClient + Send + Sync + Debug + Clone,
-    H: HintWriterClient + Send + Sync + Debug + Clone,
+    P: PreimageOracleClient + Send + Sync + Debug + Clone + 'static,
+    H: HintWriterClient + Send + Sync + Debug + Clone + 'static,
 {
     const ORACLE_LRU_SIZE: usize = 1024;
 
@@ -183,7 +183,7 @@ pub async fn prepare_witness<O>(
     canoe_address_fetcher: impl CanoeVerifierAddressFetcher,
 ) -> anyhow::Result<EigenDAWitness>
 where
-    O: CommsClient + FlushableCache + Send + Sync + Debug,
+    O: CommsClient + FlushableCache + Send + Sync + Debug + 'static,
 {
     // Run derivation for the first time to populate the witness data
     let eigenda_preimage: EigenDAPreimage =
@@ -229,7 +229,7 @@ pub async fn run_preimage_client<O>(
     evm_factory: LazyMegaEvmFactory,
 ) -> Result<EigenDAPreimage, FaultProofProgramError>
 where
-    O: CommsClient + FlushableCache + Send + Sync + Debug,
+    O: CommsClient + FlushableCache + Send + Sync + Debug + 'static,
 {
     let beacon = OracleBlobProvider::new(oracle.clone());
 
@@ -261,7 +261,7 @@ pub async fn run_within_zkvm_assume_oracle_verified<O>(
     witness: EigenDAWitness,
 ) -> anyhow::Result<()>
 where
-    O: CommsClient + FlushableCache + Send + Sync + Debug,
+    O: CommsClient + FlushableCache + Send + Sync + Debug + 'static,
 {
     info!("start the code supposed to run inside zkVM");
 
