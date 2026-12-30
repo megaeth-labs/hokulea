@@ -109,7 +109,7 @@ impl NsTable {
     }
 
     /// Read the namespace offset from the `index`th entry from the namespace table.
-    fn read_ns_offset_unchecked(&self, index: &NsIndex) -> usize {
+    pub(crate) fn read_ns_offset_unchecked(&self, index: &NsIndex) -> usize {
         let start =
             index.0 * (NS_ID_BYTE_LEN + NS_OFFSET_BYTE_LEN) + NUM_NSS_BYTE_LEN + NS_ID_BYTE_LEN;
         usize_from_bytes::<NS_OFFSET_BYTE_LEN>(&self.bytes[start..start + NS_OFFSET_BYTE_LEN])

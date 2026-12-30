@@ -141,6 +141,7 @@ where
             l1,
             inclusion,
             light_client: params.light_client,
+            epoch_height: params.epoch_height,
         };
         match hokulea_espresso_da::resolve(&body, l1_inclusion, params, &mut evidence).await {
             Ok(Verdict::Frame(frame)) => Ok(Some(Bytes::from(frame).into())),
@@ -411,6 +412,7 @@ mod tests {
     use alloy_primitives::{Bytes, B256, U256};
     use alloy_primitives::{Log, LogData};
     use alloy_rlp::Decodable;
+    use core::num::NonZeroU64;
     use eigenda_cert::certified::test_utils::certified_calldata;
     use eigenda_cert::{AltDACommitment, G1Point};
     use hokulea_espresso_da::{
@@ -1690,6 +1692,7 @@ mod tests {
         max_lead: 1_000,
         max_anchor_age: 100,
         first_block: 5_000,
+        epoch_height: NonZeroU64::new(3_000).unwrap(),
     };
     const ANCHOR_BLOCK: u64 = BLOCK_INFO.number - 10;
     const COVERAGE_BLOCK: u64 = BLOCK_INFO.number - 5;
@@ -2117,6 +2120,23 @@ mod tests {
             );
             assert!(source.espresso_commitment.is_none(), "{name}");
         }
+    }
+
+    /// An epoch-root state is signed before its block is final, so it covers nothing.
+    #[tokio::test]
+    async fn espresso_coverage_at_an_epoch_root_halts() {
+        let mut source = espresso_source(vec![legacy(espresso_calldata(&ESPRESSO))]);
+        let (espresso, _) = source.espresso.as_mut().unwrap();
+        espresso.params.epoch_height = NonZeroU64::new(COVERING.block_height + 5).unwrap();
+        let result = source.next(&BLOCK_INFO, BATCHER_ADDRESS).await;
+        assert!(
+            matches!(
+                result,
+                Err(PipelineErrorKind::Critical(PipelineError::Provider(_)))
+            ),
+            "{result:?}"
+        );
+        assert!(inclusion(&mut source).txs_requests.is_empty());
     }
 
     /// A coverage height equal to the committed block does not cover it: the block Merkle tree

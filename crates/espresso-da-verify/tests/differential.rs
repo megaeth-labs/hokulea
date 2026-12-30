@@ -90,6 +90,8 @@ enum Stage {
     ParseHeaderProof,
     HeaderProof,
     ParseNsProof,
+    /// The length rule, which only the vendored side has.
+    NamespaceLength,
     NamespaceProof,
     Panic,
 }
@@ -188,8 +190,18 @@ fn run_vendored(docs: &Docs, s: &Scenario) -> Outcome {
         out.result = Err(Stage::ParseNsProof);
         return out;
     };
-    out.result = vendored::namespace_transactions(&ns_proof, &header, s.namespace)
-        .map_err(|_| Stage::NamespaceProof);
+    out.result =
+        vendored::namespace_transactions(&ns_proof, &header, s.namespace).map_err(|e| match e {
+            vendored::EvidenceError::NamespaceLength { proven, start, end } => {
+                assert_ne!(
+                    end.checked_sub(start),
+                    Some(proven),
+                    "the lengths are equal"
+                );
+                Stage::NamespaceLength
+            }
+            _ => Stage::NamespaceProof,
+        });
     out
 }
 
@@ -334,6 +346,7 @@ struct Tally {
     both_reject_other_stage: usize,
     unsupported_only_vendored_rejects: usize,
     oversized_length_only_vendored_runs: usize,
+    length_rule_only_vendored_rejects: usize,
 }
 
 /// Mutates one JSON value of `doc` and returns a category for the mutation: the
@@ -505,7 +518,8 @@ fn is_unsupported_version(doc: &Value, pointer: &str) -> bool {
 ///
 /// Required: wherever either side accepts, both accept with identical transactions and
 /// intermediate values, except that only the vendored side rejects a header of a version
-/// it does not read (see `is_unsupported_version`). The vendored side may reject at another stage (for
+/// it does not read (see `is_unsupported_version`), and only the vendored side rejects a
+/// namespace table that gives the payload another length. The vendored side may reject at another stage (for
 /// example, it fails to parse unsupported variants that upstream parses and then
 /// rejects), but never panics where upstream does not.
 ///
@@ -576,6 +590,9 @@ fn mutations_get_the_same_verdict() {
                     {
                         &mut tally.unsupported_only_vendored_rejects
                     }
+                    (Err(Stage::NamespaceLength), Ok(_)) if cat.ends_with("/ns_table/bytes") => {
+                        &mut tally.length_rule_only_vendored_rejects
+                    }
                     (Err(_), Err(_)) => &mut tally.both_reject_other_stage,
                     _ => panic!("verdicts differ: {}", context()),
                 };
@@ -591,6 +608,7 @@ fn mutations_get_the_same_verdict() {
         total.both_reject_other_stage += t.both_reject_other_stage;
         total.unsupported_only_vendored_rejects += t.unsupported_only_vendored_rejects;
         total.oversized_length_only_vendored_runs += t.oversized_length_only_vendored_runs;
+        total.length_rule_only_vendored_rejects += t.length_rule_only_vendored_rejects;
     }
     eprintln!("total: {total:?}, unchanged values: {unchanged}");
     // The mutations reach both verdicts, so the comparison above discriminates, and

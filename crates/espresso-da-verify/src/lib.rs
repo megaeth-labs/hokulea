@@ -42,10 +42,12 @@ use alloy_primitives::U256;
 use ark_ff::{BigInteger, PrimeField};
 use ark_serialize::CanonicalSerialize;
 use hokulea_espresso_da::EspressoDaCommitment;
-use vendor::espresso_types::{v0_6::AvidmGf2NsProof, NsProof};
+use vendor::espresso_types::{v0_6::AvidmGf2NsProof, NsIndex, NsProof};
 use vendor::hotshot_types::light_client::{hash_bytes_to_field, CircuitField};
 
 mod ark_lengths;
+#[cfg(test)]
+mod namespace_length_tests;
 pub mod vendor;
 
 pub use ark_lengths::{check_ark_lengths, ArkLengthError};
@@ -86,6 +88,16 @@ pub enum EvidenceError {
         /// The first table entry holding the namespace, if any.
         first: Option<usize>,
     },
+    /// The proven payload is not as long as the namespace's range in the namespace table.
+    #[error("namespace payload is {proven} bytes, its range in the table is {start}..{end}")]
+    NamespaceLength {
+        /// The length of the proven payload.
+        proven: usize,
+        /// Where the namespace's range starts in the block payload.
+        start: usize,
+        /// Where it ends.
+        end: usize,
+    },
 }
 
 /// Returns whether `block_comm_root`, from a light-client `NewState` event, is the
@@ -124,6 +136,11 @@ pub fn verify_header_at(
 /// checks that this entry holds `namespace`. The proof must be for the first such entry,
 /// so that a table holding the namespace twice cannot be proven from either one;
 /// otherwise [`EvidenceError::NamespaceIndex`].
+///
+/// The proven payload must also be as long as that entry's range in the table; otherwise
+/// [`EvidenceError::NamespaceLength`]. The prover supplies the Reed-Solomon parameters,
+/// and the commitment binds neither them nor the length, so without this rule one header
+/// proves several payloads.
 pub fn namespace_transactions(
     proof: &NamespaceProof,
     header: &Header,
@@ -132,12 +149,21 @@ pub fn namespace_transactions(
     let namespace = NamespaceId::from(namespace);
     // A trivial proof names no entry, and verification rejects the unsupported versions.
     if let Some((NsProof::V2(AvidmGf2NsProof(ns_proof)), _)) = proof.contents() {
-        let first = header.ns_table().find_ns_id(&namespace).map(|ix| ix.0);
+        let table = header.ns_table();
+        let first = table.find_ns_id(&namespace).map(|ix| ix.0);
         if first != Some(ns_proof.ns_index) {
             return Err(EvidenceError::NamespaceIndex {
                 proven: ns_proof.ns_index,
                 first,
             });
+        }
+
+        let offset = |ix| table.read_ns_offset_unchecked(&NsIndex(ix));
+        let start = ns_proof.ns_index.checked_sub(1).map_or(0, offset);
+        let end = offset(ns_proof.ns_index);
+        let proven = ns_proof.ns_payload.len();
+        if end.checked_sub(start) != Some(proven) {
+            return Err(EvidenceError::NamespaceLength { proven, start, end });
         }
     }
     let txs = proof

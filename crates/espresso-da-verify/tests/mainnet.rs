@@ -134,9 +134,20 @@ fn namespace_proof_rejected_for_wrong_namespace() {
 
 #[test]
 fn namespace_proof_rejected_for_wrong_header() {
-    let header: Header = fixture("availability_header_38050417.json");
-    let result = namespace_transactions(&ns_proof(), &header, NAMESPACE);
-    assert!(matches!(result, Err(EvidenceError::NamespaceProof(_))));
+    // The namespace table stays, so that only the payload commitment is wrong.
+    let proof: NamespaceProof = fixture("light-client_namespace_38050417_33139.json");
+    let mut json = fixture_json("availability_header_38050417.json");
+    let other = fixture_json("availability_header_37992819.json");
+    let commitment = &mut json["fields"]["payload_commitment"];
+    assert_ne!(*commitment, other["fields"]["payload_commitment"]);
+    *commitment = other["fields"]["payload_commitment"].clone();
+    let header: Header = serde_json::from_value(json).expect("still well-formed");
+
+    let result = namespace_transactions(&proof, &header, NAMESPACE);
+    assert!(
+        matches!(result, Err(EvidenceError::NamespaceProof(_))),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -155,6 +166,32 @@ fn tampered_namespace_proof_rejected() {
     assert!(namespace_transactions(&ns_proof(), &header, NAMESPACE).is_ok());
     let result = namespace_transactions(&tampered, &header, NAMESPACE);
     assert!(matches!(result, Err(EvidenceError::NamespaceProof(_))));
+}
+
+#[test]
+fn namespace_proof_rejected_for_another_payload_length() {
+    let proof: NamespaceProof = fixture("light-client_namespace_38050417_33139.json");
+    let mut json = fixture_json("availability_header_38050417.json");
+    let table = json
+        .pointer_mut("/fields/ns_table/bytes")
+        .expect("namespace table");
+    // One entry: namespace 33139, whose range ends at 2_599 in the fixture and at 2_600 here.
+    assert_eq!(*table, "AQAAAHOBAAAnCgAA");
+    *table = "AQAAAHOBAAAoCgAA".into();
+    let header: Header = serde_json::from_value(json).expect("still well-formed");
+
+    let result = namespace_transactions(&proof, &header, NAMESPACE);
+    assert!(
+        matches!(
+            result,
+            Err(EvidenceError::NamespaceLength {
+                proven: 2_599,
+                start: 0,
+                end: 2_600
+            })
+        ),
+        "{result:?}"
+    );
 }
 
 #[test]

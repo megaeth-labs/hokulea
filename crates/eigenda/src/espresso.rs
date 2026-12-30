@@ -13,6 +13,7 @@ use alloc::{boxed::Box, format, string::ToString, vec::Vec};
 use alloy_primitives::{Address, Log};
 use async_trait::async_trait;
 use core::fmt::Display;
+use core::num::NonZeroU64;
 use hokulea_espresso_da::{Anchor, EspressoDaCommitment, Evidence, NewState, Params};
 use kona_derive::{ChainProvider, PipelineErrorKind};
 
@@ -26,8 +27,9 @@ pub trait EspressoInclusionProvider {
     type Error: Display + ToString + Into<HokuleaErrorKind>;
 
     /// The location of a light-client `NewState` log, at or below the L1 head, whose
-    /// `block_height` is greater than `c.espresso_block`. Hokulea reads the log from L1 and
-    /// halts if it is not such a log, so an honest provider never returns one that is not.
+    /// `block_height` is greater than `c.espresso_block` and is not an epoch root
+    /// ([`NewState::is_epoch_root`]). Hokulea reads the log from L1 and halts if it is not
+    /// such a log, so an honest provider never returns one that is not.
     async fn coverage(&mut self, c: &EspressoDaCommitment) -> Result<Anchor, Self::Error>;
 
     /// The transactions of namespace `c.namespace` in Espresso block `c.espresso_block`, in
@@ -82,6 +84,7 @@ pub(crate) struct L1Evidence<'a, C, P> {
     pub(crate) l1: &'a mut C,
     pub(crate) inclusion: &'a mut P,
     pub(crate) light_client: Address,
+    pub(crate) epoch_height: NonZeroU64,
 }
 
 impl<C, P> L1Evidence<'_, C, P>
@@ -147,6 +150,13 @@ where
             return Err(HokuleaErrorKind::Critical(format!(
                 "Espresso coverage {coverage:?} at height {} does not cover block {}",
                 state.block_height, c.espresso_block
+            )));
+        }
+        // Espresso validators sign an epoch-root state before its block is final.
+        if state.is_epoch_root(self.epoch_height) {
+            return Err(HokuleaErrorKind::Critical(format!(
+                "Espresso coverage {coverage:?} at height {} is an epoch root",
+                state.block_height
             )));
         }
 

@@ -93,12 +93,14 @@ mod tests {
     use crate::{BODY_LEN, NEW_STATE_TOPIC};
     use alloc::vec;
     use alloy_primitives::{Address, Bytes, LogData, B256, U256};
+    use core::num::NonZeroU64;
 
     const PARAMS: Params = Params {
         light_client: Address::repeat_byte(0x11),
         max_lead: 1_000,
         max_anchor_age: 100,
         first_block: 5_000,
+        epoch_height: NonZeroU64::new(3_000).unwrap(),
     };
     const ANCHORED_HEIGHT: u64 = 10_000;
     const L1_INCLUSION: u64 = 2_050;

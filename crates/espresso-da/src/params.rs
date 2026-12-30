@@ -1,6 +1,7 @@
 //! Per-network parameters of the validity rules.
 
 use alloy_primitives::{address, Address};
+use core::num::NonZeroU64;
 
 /// Parameters of the validity rules for one Espresso network.
 ///
@@ -17,6 +18,8 @@ pub struct Params {
     pub max_anchor_age: u64,
     /// The lowest Espresso block a commitment may name.
     pub first_block: u64,
+    /// The number of Espresso blocks in an epoch, `blocksPerEpoch()` of the light client.
+    pub epoch_height: NonZeroU64,
 }
 
 impl Params {
@@ -39,6 +42,7 @@ impl Params {
         max_lead: 300_000,
         max_anchor_age: 50_400,
         first_block: 22_949_746,
+        epoch_height: NonZeroU64::new(40_000).unwrap(),
     };
 
     /// Espresso Decaf testnet.
@@ -54,5 +58,6 @@ impl Params {
         max_lead: 40_000,
         max_anchor_age: 50_400,
         first_block: 12_424_082,
+        epoch_height: NonZeroU64::new(3_000).unwrap(),
     };
 }

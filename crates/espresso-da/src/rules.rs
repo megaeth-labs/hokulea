@@ -151,12 +151,14 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use alloy_primitives::{Address, Bytes, LogData, B256, U256};
+    use core::num::NonZeroU64;
 
     const PARAMS: Params = Params {
         light_client: Address::repeat_byte(0x11),
         max_lead: 1_000,
         max_anchor_age: 100,
         first_block: 5_000,
+        epoch_height: NonZeroU64::new(3_000).unwrap(),
     };
 
     fn commitment(espresso_block: u64, l1_block: u64) -> EspressoDaCommitment {

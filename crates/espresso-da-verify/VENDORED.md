@@ -56,9 +56,19 @@ name; `x.rs` next to `x/` stands for upstream `x/mod.rs`.
   elements cannot fit in the bytes after it before ark-serialize allocates for it.
   Upstream aborts the process on such a length; here it is a serde error. Encodings
   are unchanged, and every input rejected this way upstream rejects too (or aborts on).
+- **Visibility.** `NsTable::read_ns_offset_unchecked` is `pub(crate)`, for the length rule
+  below.
 - **Pruning.** Builders, construction, state transitions, query types, logging and
   upstream tests are removed. `StakeTableState` is an uninhabited type: a header only
   carries its commitment, which depends on the tag alone.
+
+## Stricter than upstream
+
+`namespace_transactions` (`src/lib.rs`), which wraps the vendored `NamespaceProof::verify`,
+rejects two kinds of proof that upstream accepts: one for another namespace table entry
+than the first that holds the namespace, and one whose payload is not as long as that
+entry's range in the table. The second is a soundness rule: the prover supplies the
+Reed-Solomon parameters, and the namespace commitment binds neither them nor the length.
 
 The bincode layout (what VBS wraps) is preserved and checked by the differential tests
 on the fixtures; no VBS envelope is tested.
@@ -74,7 +84,8 @@ on the fixtures; no VBS envelope is tested.
 - `mutations_get_the_same_verdict`: seeded single-value mutations of every fixture
   (`MUTATIONS_PER_DOC`, default 150 per document). Wherever either side accepts, both
   accept with identical transactions and intermediate values; the vendored side may
-  reject only an unsupported version on its own, and never panics where upstream does
+  reject only an unsupported version or a namespace table that breaks the length rule on
+  its own, and never panics where upstream does
   not. The vendored side runs every mutation. Upstream skips the mutations that
   `check_ark_lengths` rejects, since it would abort in `Vec::with_capacity`; the
   vendored side must reject those at parsing.

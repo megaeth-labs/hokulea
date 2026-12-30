@@ -1,6 +1,7 @@
 //! The light-client `NewState` event a commitment is anchored to.
 
 use alloy_primitives::{b256, Address, Log, B256, U256};
+use core::num::NonZeroU64;
 
 /// `keccak256("NewState(uint64,uint64,uint256)")`.
 pub const NEW_STATE_TOPIC: B256 =
@@ -41,6 +42,15 @@ impl NewState {
             block_height: topic_u64(block_height)?,
             block_comm_root: U256::from_be_bytes(block_comm_root),
         })
+    }
+
+    /// Returns whether this is the state of an epoch root, five blocks before the end of
+    /// an epoch.
+    ///
+    /// Espresso validators sign an epoch-root state before its block is final, so such a
+    /// state proves nothing about the blocks below it.
+    pub fn is_epoch_root(&self, epoch_height: NonZeroU64) -> bool {
+        (u128::from(self.block_height) + 5) % u128::from(epoch_height.get()) == 0
     }
 }
 
@@ -100,6 +110,25 @@ mod tests {
                 block_comm_root: U256::from(0xabcdu64),
             })
         );
+    }
+
+    #[test]
+    fn epoch_root_is_five_blocks_before_the_epoch_end() {
+        let is_root = |block_height, epoch_height| {
+            NewState {
+                view: 0,
+                block_height,
+                block_comm_root: U256::ZERO,
+            }
+            .is_epoch_root(NonZeroU64::new(epoch_height).unwrap())
+        };
+        assert!(is_root(39_995, 40_000));
+        assert!(is_root(38_039_995, 40_000));
+        for height in [0, 39_994, 39_996, 40_000, 37_992_819] {
+            assert!(!is_root(height, 40_000), "{height}");
+        }
+        // u64::MAX - 4 plus 5 is 2^64, which a wrapping addition would take for 0.
+        assert!(!is_root(u64::MAX - 4, 40_000));
     }
 
     #[test]
