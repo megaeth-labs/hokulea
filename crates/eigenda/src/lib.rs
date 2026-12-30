@@ -24,6 +24,9 @@ pub use traits::{
 mod eigenda;
 pub use eigenda::EigenDADataSource;
 
+mod espresso;
+pub use espresso::{EspressoDa, EspressoInclusionProvider, NoEspresso};
+
 mod eigenda_preimage;
 pub use eigenda_preimage::EigenDAPreimageSource;
 

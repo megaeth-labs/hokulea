@@ -1,10 +1,12 @@
-//! An implementation of the [EigenDAPreimageProvider] trait for tests.
+//! Implementations of the [EigenDAPreimageProvider] and [EspressoInclusionProvider] traits for
+//! tests.
 
 use crate::errors::HokuleaErrorKind;
-use crate::{EigenDAPreimageProvider, EncodedPayload};
-use alloc::vec::Vec;
+use crate::{EigenDAPreimageProvider, EncodedPayload, EspressoInclusionProvider};
+use alloc::{collections::VecDeque, vec::Vec};
 use alloy_primitives::{map::HashMap, Bytes, B256};
 use eigenda_cert::{AltDACommitment, CertifiedCommitment};
+use hokulea_espresso_da::{Anchor, EspressoDaCommitment, NewState};
 
 use alloc::boxed::Box;
 use alloc::string::ToString;
@@ -20,6 +22,9 @@ pub enum TestHokuleaProviderError {
     /// Critical Oracle error
     #[error("Critical error")]
     Critical,
+    /// A provider error that claims a discard
+    #[error("Discard error")]
+    Discard,
 }
 
 impl From<TestHokuleaProviderError> for HokuleaErrorKind {
@@ -32,6 +37,9 @@ impl From<TestHokuleaProviderError> for HokuleaErrorKind {
             }
             TestHokuleaProviderError::Critical => {
                 HokuleaErrorKind::Critical("Critical error".to_string())
+            }
+            TestHokuleaProviderError::Discard => {
+                HokuleaErrorKind::Discard("Discard error".to_string())
             }
         }
     }
@@ -122,5 +130,55 @@ impl EigenDAPreimageProvider for TestEigenDAPreimageProvider {
             .get(commitment.body())
             .unwrap()
             .clone()
+    }
+}
+
+/// A mock [EspressoInclusionProvider](crate::EspressoInclusionProvider): serves `coverage` and
+/// `txs` after the queued faults, and records every request.
+#[derive(Debug, Clone)]
+pub(crate) struct TestEspressoInclusion {
+    pub coverage: Anchor,
+    pub coverage_faults: VecDeque<TestHokuleaProviderError>,
+    pub txs: Vec<Vec<u8>>,
+    pub txs_faults: VecDeque<TestHokuleaProviderError>,
+    pub coverage_requests: Vec<EspressoDaCommitment>,
+    pub txs_requests: Vec<(EspressoDaCommitment, NewState)>,
+}
+
+impl TestEspressoInclusion {
+    pub(crate) fn new(coverage: Anchor, txs: Vec<Vec<u8>>) -> Self {
+        Self {
+            coverage,
+            coverage_faults: VecDeque::new(),
+            txs,
+            txs_faults: VecDeque::new(),
+            coverage_requests: Vec::new(),
+            txs_requests: Vec::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl EspressoInclusionProvider for TestEspressoInclusion {
+    type Error = TestHokuleaProviderError;
+
+    async fn coverage(&mut self, c: &EspressoDaCommitment) -> Result<Anchor, Self::Error> {
+        self.coverage_requests.push(*c);
+        match self.coverage_faults.pop_front() {
+            Some(fault) => Err(fault),
+            None => Ok(self.coverage),
+        }
+    }
+
+    async fn transactions(
+        &mut self,
+        c: &EspressoDaCommitment,
+        coverage: &NewState,
+    ) -> Result<Vec<Vec<u8>>, Self::Error> {
+        self.txs_requests.push((*c, *coverage));
+        match self.txs_faults.pop_front() {
+            Some(fault) => Err(fault),
+            None => Ok(self.txs.clone()),
+        }
     }
 }

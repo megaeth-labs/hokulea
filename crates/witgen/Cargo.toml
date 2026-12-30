@@ -12,11 +12,13 @@ kona-protocol.workspace = true
 kona-preimage.workspace = true
 hokulea-proof.workspace = true
 hokulea-eigenda.workspace = true
+hokulea-espresso-da.workspace = true
 eigenda-cert.workspace = true
 canoe-provider.workspace = true
 canoe-verifier-address-fetcher.workspace = true
 
 async-trait.workspace = true
+thiserror.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 
