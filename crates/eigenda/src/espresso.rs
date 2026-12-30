@@ -47,11 +47,14 @@ pub trait EspressoInclusionProvider {
 }
 
 /// Espresso DA configuration of an [EigenDADataSource](crate::EigenDADataSource). Without
-/// it, an Espresso commitment halts derivation.
+/// it, Espresso commitments are dropped.
 #[derive(Debug, Clone)]
 pub struct EspressoDa<P> {
     /// The network's validity-rule parameters.
     pub params: Params,
+    /// The Unix timestamp in seconds from which Espresso commitments are resolved. One included
+    /// in an L1 block with an earlier timestamp is dropped.
+    pub activation_time: u64,
     /// Supplies the evidence hokulea cannot read from L1.
     pub inclusion: P,
 }

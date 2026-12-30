@@ -25,7 +25,8 @@ use tracing::{error, warn};
 /// Otherwise, EOF is sent if iterator is empty
 ///
 /// Espresso DA commitments (generic commitment, layer byte `0x45`) are resolved only when the
-/// source is built [with_espresso](Self::with_espresso); otherwise they halt derivation.
+/// source is built [with_espresso](Self::with_espresso) and the L1 block that includes them is
+/// at or after the [activation time](EspressoDa::activation_time); otherwise they are dropped.
 #[derive(Debug, Clone)]
 pub struct EigenDADataSource<C, B, A, S = EthereumDataSource<C, B>, P = NoEspresso>
 where
@@ -49,7 +50,7 @@ where
     /// that included it. The inbox item is already consumed, so the retry resolves this one.
     pub espresso_commitment: Option<(Bytes, u64)>,
     /// Espresso DA configuration with the L1 chain provider its evidence is read from; `None`
-    /// when Espresso DA is off.
+    /// when no activation is scheduled.
     espresso: Option<(EspressoDa<P>, C)>,
     _l1_providers: PhantomData<(C, B)>,
 }
@@ -130,7 +131,13 @@ where
         body: Bytes,
         l1_inclusion: u64,
     ) -> PipelineResult<Option<InboxData>> {
-        let Some((EspressoDa { params, inclusion }, l1)) = self.espresso.as_mut() else {
+        let Some((
+            EspressoDa {
+                params, inclusion, ..
+            },
+            l1,
+        )) = self.espresso.as_mut()
+        else {
             error!("Hokulea halts at an Espresso DA commitment: Espresso DA is not configured");
             return Err(PipelineError::Provider(
                 "Espresso DA commitment, but Espresso DA is not configured".into(),
@@ -293,6 +300,17 @@ where
             if local_data.get(1) == Some(&GENERIC_COMMITMENT_TYPE)
                 && is_espresso_body(&local_data[2..])
             {
+                let active = self
+                    .espresso
+                    .as_ref()
+                    .is_some_and(|(espresso, _)| block_ref.timestamp >= espresso.activation_time);
+                if !active {
+                    warn!(
+                        "Hokulea derivation drops an Espresso DA commitment included before the activation: {}",
+                        block_ref
+                    );
+                    return self.next(block_ref, batcher_addr).await;
+                }
                 return match self
                     .resolve_espresso(local_data.slice(2..), block_ref.number)
                     .await?
@@ -1827,6 +1845,7 @@ mod tests {
             espresso_l1(L1Gap::None),
             EspressoDa {
                 params: ESPRESSO_PARAMS,
+                activation_time: BLOCK_INFO.timestamp,
                 inclusion: TestEspressoInclusion::new(COVERAGE, namespace_txs()),
             },
         )
@@ -2156,24 +2175,55 @@ mod tests {
         assert!(inclusion(&mut source).txs_requests.is_empty());
     }
 
-    /// Without Espresso DA configured, an Espresso commitment halts derivation instead of being
-    /// skipped or read as EigenDA.
+    /// Without a scheduled activation, an Espresso commitment is dropped, never read as EigenDA.
     #[tokio::test]
-    async fn espresso_commitment_halts_when_espresso_is_off() {
+    async fn espresso_commitment_is_dropped_when_no_activation_is_scheduled() {
         let mut source = scripted_source(vec![
             legacy(espresso_calldata(&ESPRESSO)),
             legacy(Bytes::from_static(NOT_ALTDA)),
         ]);
-        let result = source.next(&BLOCK_INFO, BATCHER_ADDRESS).await;
-        assert!(
-            matches!(
-                result,
-                Err(PipelineErrorKind::Critical(PipelineError::Provider(_)))
-            ),
-            "{result:?}"
+        assert_eq!(
+            source.next(&BLOCK_INFO, BATCHER_ADDRESS).await,
+            Ok(legacy(Bytes::from_static(NOT_ALTDA)))
         );
         assert!(source.espresso_commitment.is_none());
         assert!(source.altda_commitment.is_none());
+    }
+
+    /// The timestamp of the including L1 block decides, and the activation time itself is active.
+    #[tokio::test]
+    async fn espresso_commitments_resolve_from_the_activation_time_on() {
+        const ACTIVATION: u64 = 1_800_000_000;
+        for (timestamp, resolved) in [
+            (ACTIVATION - 1, false),
+            (ACTIVATION, true),
+            (ACTIVATION + 1, true),
+        ] {
+            let mut source = espresso_source(vec![
+                legacy(espresso_calldata(&ESPRESSO)),
+                legacy(Bytes::from_static(NOT_ALTDA)),
+            ]);
+            source.espresso.as_mut().unwrap().0.activation_time = ACTIVATION;
+            let block = BlockInfo {
+                timestamp,
+                ..BLOCK_INFO
+            };
+            let expected = if resolved {
+                espresso_frame()
+            } else {
+                legacy(Bytes::from_static(NOT_ALTDA))
+            };
+            assert_eq!(
+                source.next(&block, BATCHER_ADDRESS).await,
+                Ok(expected),
+                "{timestamp}"
+            );
+            assert_eq!(
+                inclusion(&mut source).txs_requests.is_empty(),
+                !resolved,
+                "{timestamp}"
+            );
+        }
     }
 
     /// EigenDA, Espresso and plain calldata items of one inbox derive in inbox order.
